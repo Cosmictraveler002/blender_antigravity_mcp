@@ -1,5 +1,5 @@
 """
-Generalized Image Geometry Analyzer (v4.0.0)
+Generalized Image Geometry Analyzer
 ==============================================
 Object-agnostic 2D computer vision analyzer for 3D reconstruction.
 Extracts:

@@ -87,24 +87,38 @@ class BlenderConnection:
             raise ConnectionError("Not connected to Blender")
         
         command = {"type": command_type, "params": params or {}}
-        self.sock.settimeout(180.0)
-        self.sock.sendall(json.dumps(command).encode('utf-8'))
-        
-        # Receive response
-        chunks = []
+        self.sock.settimeout(float(os.getenv("BLENDER_TIMEOUT", "180")))
+        self.sock.sendall(json.dumps(command).encode('utf-8') + b'\n')
+
+        # Receive one response: newline-delimited (current add-on) or a bare
+        # JSON object (older add-ons).
+        buf = b''
         while True:
-            chunk = self.sock.recv(8192)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                # A late reply would be read as the answer to the next command:
+                # drop the connection instead.
+                self.disconnect()
+                raise Exception("Timed out waiting for Blender (raise BLENDER_TIMEOUT for long operations)")
             if not chunk:
                 break
-            chunks.append(chunk)
-            try:
-                data = b''.join(chunks)
-                response = json.loads(data.decode('utf-8'))
-                if response.get("status") == "error":
-                    raise Exception(response.get("message", "Unknown error"))
-                return response.get("result", {})
-            except json.JSONDecodeError:
+            buf += chunk
+            nl = buf.find(b'\n')
+            if nl != -1:
+                response = json.loads(buf[:nl].decode('utf-8'))
+            elif buf.rstrip().endswith(b'}'):
+                try:
+                    response = json.loads(buf.decode('utf-8'))
+                except json.JSONDecodeError:
+                    continue
+            else:
                 continue
+            if response.get("status") == "error":
+                raise Exception(response.get("message", "Unknown error"))
+            return response.get("result", {})
+        # Connection closed: drop it so the next call reconnects.
+        self.disconnect()
         raise Exception("Incomplete response from Blender")
 
 # Global connection

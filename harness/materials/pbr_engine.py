@@ -17,11 +17,12 @@ import shutil
 import urllib.request
 import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple
+from harness import __version__
 import numpy as np
 from PIL import Image
 
 
-USER_AGENT = "BlenderMCP/4.0 (Windows; Python-Harness)"
+USER_AGENT = f"blender-harness/{__version__} (+python-urllib)"
 
 
 class PolyHavenClient:

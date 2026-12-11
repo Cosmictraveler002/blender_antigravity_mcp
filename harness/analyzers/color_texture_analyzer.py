@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from typing import Dict, Any, Tuple, List, Optional
+from harness import __version__
 from sklearn.cluster import KMeans
 from skimage.feature import local_binary_pattern
 import scipy.ndimage as ndi
@@ -350,7 +351,7 @@ class ColorTextureAnalyzer:
         doc = {
             "meta": {
                 "source_image": os.path.basename(self.image_path),
-                "framework_version": "3.0.0",
+                "framework_version": __version__,
                 "geometry_doc_used": bool(self.geom_doc is not None)
             },
             "dominant_palette": palette,

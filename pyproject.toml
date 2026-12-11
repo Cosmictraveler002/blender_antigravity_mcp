@@ -1,6 +1,6 @@
 [project]
 name = "blender-harness"
-version = "4.0.0"
+dynamic = ["version"]
 description = "Multi-Project 2D Image to 3D Blender Reconstruction & Self-Refining Harness with Model Context Protocol (MCP)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,6 +40,16 @@ blender-mcp = "mcp_server.server:main"
 requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.dynamic]
+version = {attr = "harness.__version__"}
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["harness*", "mcp_server*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/harness"]
+markers = [
+    "blender: needs a running Blender with the MCP add-on (skipped automatically when unreachable)",
+    "known_defect: documents a reviewed bug scheduled for a later refactor stage (strict xfail)",
+]

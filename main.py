@@ -1,8 +1,6 @@
-from blender_mcp.server import main as server_main
+"""Compatibility entry point: runs the Blender MCP stdio server (same as the `blender-mcp` script)."""
 
-def main():
-    """Entry point for the blender-mcp package"""
-    server_main()
+from mcp_server.server import main
 
 if __name__ == "__main__":
     main()

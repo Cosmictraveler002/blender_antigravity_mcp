@@ -62,15 +62,7 @@ def run_refinement(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
         print(f"[Refine] Executing project refinement script: {refine_script}")
 
         env = os.environ.copy()
-        env["HARNESS_SPEC_DIR"] = project.specs_dir
-        env["HARNESS_GEOM_JSON"] = geom_json
-        env["HARNESS_COLOR_JSON"] = color_json
-        env["HARNESS_REPORTS_DIR"] = project.reports_dir
-        env["HARNESS_RENDER_DIR"] = project.renders_dir
-        env["HARNESS_TEXTURE_DIR"] = project.textures_dir
-        env["HARNESS_COMPARISON_JSON"] = comparison_json
-        env["HARNESS_MAX_ITERATIONS"] = str(convergence.max_iterations)
-        env["HARNESS_CONVERGENCE_THRESHOLD"] = str(convergence.geometry_score_threshold * 100)
+        env.update(project.harness_env(config))
         env["PYTHONPATH"] = os.getcwd() + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
 
         proc = subprocess.run(

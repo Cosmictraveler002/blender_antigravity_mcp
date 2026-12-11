@@ -3,13 +3,6 @@ Consolidated Color Mathematics Utilities
 =========================================
 Single canonical implementation of sRGB ↔ CIE XYZ ↔ CIE L*a*b* conversions,
 CIEDE2000 perceptual color difference, and related utilities.
-
-Eliminates 4+ duplicate implementations previously scattered across:
-  - verify_and_refine_bottle.py
-  - test_accuracy.py
-  - render_geometry_comparator.py
-  - color_texture_analyzer.py
-  - iterative_blender_loop.py
 """
 
 import math

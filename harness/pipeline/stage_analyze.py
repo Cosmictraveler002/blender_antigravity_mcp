@@ -13,6 +13,7 @@ Orchestrates the unified multi-modal vision and material pipeline:
 import os
 import json
 from typing import Any, Dict
+from harness import __version__
 
 from harness.config import HarnessConfig
 from harness.project_loader import ProjectDefinition
@@ -66,7 +67,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     master_json = os.path.join(output_dir, "master_3d_design_specification.json")
 
     print("=" * 76)
-    print(" ADVANCED MULTI-MODAL 2D IMAGE TO 3D DESIGN ANALYSIS FRAMEWORK (v4.0.0)")
+    print(f" ADVANCED MULTI-MODAL 2D IMAGE TO 3D DESIGN ANALYSIS FRAMEWORK (v{__version__})")
     print(f" Project: {project.name}")
     print(f" Reference Image: {image_path}")
     print("=" * 76)
@@ -158,7 +159,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
             "source_image": os.path.basename(image_path),
             "project_name": project.name,
             "project_version": project.version,
-            "framework_version": "4.0.0",
+            "framework_version": __version__,
             "pipeline": [
                 "GeminiVisionAnalyzer",
                 "GeometryAnalyzer",

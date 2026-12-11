@@ -5,6 +5,7 @@ Usage:
     python -m harness run <project-name> [--stage <stage>] [--dry-run]
     python -m harness list
     python -m harness info <project-name>
+    python -m harness doctor
 """
 
 import sys
@@ -22,6 +23,7 @@ if sys.platform == "win32":
 from harness import __version__, __harness_name__
 from harness.config import DEFAULT_CONFIG
 from harness.project_loader import load_project, discover_projects, list_projects
+from harness.pipeline import STAGE_ORDER
 
 
 def cmd_run(args):
@@ -57,8 +59,8 @@ def cmd_run(args):
         "report": run_report,
     }
 
-    valid_stages = ["analyze", "generate", "capture", "compare", "refine", "report"]
-    stage_order = ["analyze", "generate", "capture", "compare", "refine", "report"]
+    valid_stages = list(STAGE_ORDER)
+    stage_order = list(STAGE_ORDER)
 
     if args.stage:
         if args.stage not in stages:
@@ -114,6 +116,25 @@ def cmd_info(args):
         print(f"Render: {r.resolution[0]}x{r.resolution[1]}, {r.samples}spp, {r.view_transform}")
 
 
+def cmd_doctor(args):
+    """Check the Blender connection and version support."""
+    from harness.blender.compat import probe_blender
+    cfg = DEFAULT_CONFIG.blender
+    print(f"Blender endpoint: {cfg.host}:{cfg.port} (timeout {cfg.timeout:.0f}s)")
+    info = probe_blender(host=cfg.host, port=cfg.port, timeout=min(cfg.timeout, 30.0))
+    if info.get("status") != "success":
+        print(f"  [FAIL] {info.get('error_type', 'error')}: {info.get('message')}")
+        sys.exit(1)
+    support = info["support"]
+    tag = {"supported": "OK", "untested_newer": "WARN", "too_old": "FAIL"}[support["status"]]
+    print(f"  [{tag}] Blender {info['version_string']} - {support['message']}")
+    print(f"  EEVEE engine id: {info.get('eevee_engine')}")
+    print(f"  Render engines:  {', '.join(info.get('engines', []))}")
+    print(f"  'Standard' view transform available: {'Standard' in info.get('view_transforms', [])}")
+    if not support["supported"]:
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="harness",
@@ -124,7 +145,7 @@ def main():
     # run
     run_parser = subparsers.add_parser("run", help="Execute pipeline for a project")
     run_parser.add_argument("project", help="Project name (directory name under projects/)")
-    run_parser.add_argument("--stage", choices=["analyze", "generate", "capture", "compare", "refine", "report"],
+    run_parser.add_argument("--stage", choices=STAGE_ORDER,
                            help="Run only a specific stage (default: all)")
     run_parser.add_argument("--dry-run", action="store_true", help="Show what would run without executing")
     run_parser.add_argument("--continue-on-error", action="store_true", help="Don't stop on stage failure")
@@ -138,6 +159,10 @@ def main():
     info_parser = subparsers.add_parser("info", help="Show project details")
     info_parser.add_argument("project", help="Project name")
     info_parser.set_defaults(func=cmd_info)
+
+    # doctor
+    doctor_parser = subparsers.add_parser("doctor", help="Check Blender connection and version support")
+    doctor_parser.set_defaults(func=cmd_doctor)
 
     args = parser.parse_args()
     if not args.command:

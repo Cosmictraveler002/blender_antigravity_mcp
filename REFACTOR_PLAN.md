@@ -1,6 +1,6 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
-**Status:** Draft for review
+**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 next
 **Branch:** `claude/repo-review-pipelines-4c1xoh`
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
@@ -13,6 +13,14 @@
 3. **Linear colour everywhere inside Blender.** JSON artifacts store both `srgb` (for display and comparison) and `linear` (for sockets). Only `linear` is ever written to a shader socket.
 4. **No object-specific code in `harness/`.** Bottle, house and tree logic moves to `projects/<name>/` hooks or is replaced by generic mask-based logic.
 5. **Every score is measured or absent.** No constant placeholder scores. A metric that cannot be computed is reported as `null` and left out of the aggregate.
+
+### Decisions taken (from review)
+| Topic | Decision |
+|---|---|
+| Segmentation model | Local model allowed, **total weights ≤ 1.5–2 GB** (BiRefNet-class matting + SAM-class box-to-mask fit this) |
+| AI texture generation | **Nano Banana** (Gemini 2.5 Flash Image; model id configurable for newer versions). Without API access the harness writes the exact prompt plus input crops to a `texture_requests/` folder so the user can generate the image and drop it back in |
+| Blender support | **3.6 LTS through 5.x**, with run-time capability discovery instead of per-version branches; newer untested majors run with a warning |
+| Still open | `legacy_src/` delete vs. archive; bottle as the primary test project |
 
 ### Where tests run
 | Test type | Runs where |
@@ -33,8 +41,15 @@
 | 0.3 | Remove the committed Rodin key, dead `iterative_blender_loop.py`, root duplicates `addon.py` / `server.py`, broken `main.py` / `start_server.bat` paths, `legacy_src/` (or move it to an archive branch) | various |
 | 0.4 | Single version constant (`harness.__version__`) used everywhere | docs, reports |
 | 0.5 | Real test scaffold: `tests/harness/`, fixtures generator, `conftest.py` with a `blender` marker; move the MCP stdio experiments to `tests/mcp_protocol/` | `tests/` |
+| 0.6 | Blender compatibility layer: supported range 3.6 LTS–5.x, version probe, Blender-side helpers (BSDF socket aliases, EEVEE engine id, geometry object types discovered at run time), `python -m harness doctor` | `harness/blender/compat.py`, `harness/__main__.py` |
 
 **Acceptance:** `pytest` passes; a 5-minute dummy Blender job returns cleanly or times out with a readable error; `grep` finds no secrets or absolute user paths.
+
+**Stage 0 status:**
+- Done: 0.1–0.6. Socket client and add-on use newline-delimited JSON (older clients and add-ons still work), configurable timeouts with a structured error contract, `send_blender_script` injects env + `__file__` + `__name__`, `ProjectDefinition.harness_env()` is the single env contract, version comes from `harness.__version__`, capture has its own `viewport_capture.timeout` (default 1800 s).
+- Removed: root `addon.py` / `server.py` duplicates, `iterative_blender_loop.py` (hardcoded `C:/Users/...` paths), the cloud/MatSynth demo modules (fabricated URLs, hardcoded Rodin key).
+- Not changed: `mcp_server/addon.py` still embeds the upstream add-on's public Rodin free-trial key, which its Hyper3D "free trial" option depends on; `legacy_src/` is kept until you decide.
+- Tests: 49 pass (including the add-on socket handler run against a stubbed `bpy`), 3 strict `known_defect` xfails (profile length mismatch, sRGB in linear sockets, palette crash on flat-colour images), 4 live-Blender tests skipped here. **To do on your machine:** `python -m harness doctor` and `pytest -m blender` with the reinstalled add-on.
 
 ---
 
@@ -64,13 +79,19 @@ This is where your proposal goes. See §9 for my assessment.
 ### 2A. Photometric normalisation (needed by everything else)
 - White balance and exposure from the background / grey-world on the non-object pixels (alpha = 0), with an optional grey-card override in `project.yaml`.
 - Specular mask (existing HSV rule, but only inside the component mask).
+- Fix the palette crash on images with fewer distinct colours than k (known-defect test).
 - Optional de-lighting: plug-in interface for an intrinsic-decomposition model. Off by default; the simple path is "median of diffuse pixels after white balance".
 - Output per component: `albedo_srgb`, `albedo_linear`, `roughness_estimate` (from highlight size and spread, not gradient energy), `metallic_hint`, plus a confidence value for each.
 
 ### 2B. Alpha-derived textures (new main path)
 For each component mask, classify the surface region into:
 1. **Unique detail** (labels, logos, printed text, decals): extract an RGBA **decal** (photo pixels + mask alpha), rectify it if the profile says the surface is curved (cylindrical unwrap using the Stage 1 radial profile), and dilate edge colour to avoid halos.
-2. **Repeating material** (wood, fabric, coating): take the largest clean diffuse patch, rectify it, and make it **tileable** (image quilting / patch-based synthesis in-house; AI seamless generation as an optional backend). Derive roughness and normal maps from it (high-pass height → normal; luminance variance → roughness modulation, centred on the 2A roughness estimate).
+2. **Repeating material** (wood, fabric, coating): take the largest clean diffuse patch, rectify it, and make it **tileable** (image quilting / patch-based synthesis in-house; Nano Banana as the AI backend). Derive roughness and normal maps from it (high-pass height → normal; luminance variance → roughness modulation, centred on the 2A roughness estimate).
+
+### 2B′. Nano Banana backend and manual fallback
+- `harness/materials/generators/nano_banana.py`: sends the cut-out crop (RGBA) plus a structured prompt (tileable / decal clean-up / fill unseen side, target albedo, "no lighting, no shadows, orthographic, flat") to the Gemini image model; key read from `GEMINI_API_KEY` in a header, model id from config.
+- Without access (no key, quota, or error), the stage does not fail: it writes `outputs/texture_requests/<component>/{prompt.md, input.png, expected_output.txt}` and marks the component `source: pending_user_texture`. Re-running Stage 2 picks up any `outputs/texture_requests/<component>/result.png` the user drops in.
+- Every generated image is checked before use: tileability (seam ΔE), mean colour against the 2A albedo (ΔE₀₀ ≤ 5), and size; failures fall back to the in-house synthesis.
 3. **Uniform** (plain paint, plastic): no image; flat linear albedo plus scalar roughness.
 
 ### 2C. PBR library as a secondary source
@@ -81,7 +102,7 @@ For each component mask, classify the surface region into:
 ### 2D. Node graph builder (rewrite)
 - Layered graph: `Base (tileable or flat) → Decal layers (Mix, factor = decal alpha) → Principled BSDF`.
 - Albedo normalisation instead of multiply-tint: `tex / mean(tex) * target_linear`.
-- Sockets looked up by name and type, never by index; Blender 4.x and 3.6 tested.
+- Sockets looked up by name and type, never by index, using the Stage 0.6 compat helpers; tested on 3.6 LTS, 4.2 LTS and 5.x.
 - UV-less fallback: box / triplanar projection when the mesh has no UV map; texture scale from real-world size.
 
 **Artifacts:** `material_manifest.json` (schema v2: per component `source: alpha_tile | decal | flat | library`, maps, linear albedo, confidences), `textures/<component>/{albedo,roughness,normal}.png`, `textures/<component>/decals/*.png`.
@@ -196,14 +217,11 @@ Stages 1, 2 and 5 can be tested completely without Blender, so most of the work 
 | Limited resolution for close-ups | Upscaling backend optional; tileable synthesis can output at any size |
 | Alpha edge halos in mip-maps | Edge-colour dilation and premultiplied-alpha handling when writing decals |
 
-**On "new tech" (AI image generation):** It's useful for two narrow jobs: making a crop seamless/tileable, and filling texture the photo never shows. It shouldn't be the main source, because generated pixels drift from the reference, which is exactly the inconsistency we're trying to remove. Every AI backend sits behind an interface, is off by default, and its outputs are labelled `source: generated` in the manifest so the compare stage can tell them apart.
+**On "new tech" (AI image generation):** It's useful for two narrow jobs: making a crop seamless/tileable, and filling texture the photo never shows. It shouldn't be the main source, because generated pixels drift from the reference, which is exactly the inconsistency we're trying to remove. The backend is Nano Banana (see 2B′), with a manual prompt hand-off when it isn't available; its outputs are labelled `source: generated` in the manifest so the compare stage can tell them apart.
 
 ---
 
-## 10. Decisions needed from you
+## 10. Open decisions
 
-1. **Matting / segmentation backend:** OK to add a local model dependency (BiRefNet- or SAM-class, PyTorch, about 0.5–2 GB of weights), or keep it optional and stay with GrabCut by default?
-2. **AI texture generation:** which provider, if any, should the optional backend target first?
-3. **Blender version floor:** 4.2 LTS only, or keep 3.6 support?
-4. **Legacy code:** delete `legacy_src/` and root duplicates, or move them to an archive branch?
-5. **Project-specific logic:** is the bottle project the main test case? Its landmark code would move to `projects/bottle/hooks.py`.
+1. **Legacy code:** delete `legacy_src/` (it stays in git history) or move it to an archive branch? Root duplicates are already removed.
+2. **Project-specific logic:** is the bottle project the main test case? Its landmark code would move to `projects/bottle/hooks.py`.

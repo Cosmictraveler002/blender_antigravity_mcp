@@ -12,7 +12,7 @@ from typing import Dict, Any, Optional, List
 
 from harness.config import DEFAULT_CONFIG, HarnessConfig, ViewportCaptureConfig
 from harness.project_loader import ProjectDefinition
-from harness.blender.client import send_blender_code
+from harness.blender.client import send_blender_code, is_error
 
 
 class MultiViewportRenderer:
@@ -99,11 +99,11 @@ capture_result = run_viewport_capture(params)
         port = self.config.blender.port
 
         print(f"[MultiViewportRenderer] Transmitting multi-viewport capture script to Blender ({host}:{port})...")
-        res = send_blender_code(exec_payload, host=host, port=port)
+        res = send_blender_code(exec_payload, host=host, port=port, timeout=vp_cfg.timeout)
 
-        if not res or res.get("status") == "error":
+        if is_error(res):
             err_msg = res.get("message", "Unknown error from Blender") if res else "No response from Blender"
-            raise RuntimeError(f"Multi-viewport capture failed: {err_msg}")
+            raise RuntimeError(f"Multi-viewport capture failed ({res.get('error_type', 'error') if res else 'none'}): {err_msg}")
 
         # Verify renders on disk
         verified_viewports = []

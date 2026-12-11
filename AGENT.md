@@ -15,7 +15,7 @@ This repository is an **automated 2D image to 3D Blender reconstruction & closed
 - **NEVER put project-specific logic or component names in `harness/`**. Terms like `"BottleBody"`, `"BambooCap"`, or bottle dimensions MUST NOT exist in `harness/`. The harness must remain 100% object-agnostic.
 - **MANDATORY POST-STAGE 1 REQUIREMENT**: In every new project, after Stage 1 analysis produces the specifications, the LLM/Agent MUST generate BOTH `scripts/generate_<name>.py` AND `scripts/refine_<name>.py` (subclassing `BaseRefinementEngine`) before running Stage 2 and Stage 4.
 - **NEVER hardcode absolute paths in project scripts**. Always resolve paths relative to `os.path.dirname(__file__)` or inspect `os.environ` keys injected by the harness.
-- **NEVER run long-running Blender operations without socket timeout handling**. The socket client default timeout is 60 seconds.
+- **NEVER run long-running Blender operations without socket timeout handling**. The socket client timeout defaults to 60 s (`BLENDER_TIMEOUT`); pass `timeout=` for long jobs. `send_blender_code` never raises for transport problems: always check `is_error(response)` and `response["error_type"]` (`connection`, `timeout`, `protocol`, `execution`).
 - **NEVER compare rendered images using raw RGB Euclidean distance**. Always use perceptual CIE $L^*a^*b^*$ and **CIEDE2000 ($\Delta E_{00}$)** from `harness.utils.color_math`.
 - **NEVER alter color math implementations in individual files**. Use canonical functions from `harness.utils.color_math`.
 
@@ -78,11 +78,19 @@ python -m harness run <project_name> --dry-run
 
 ## 4. Environment Variables Contract for Project Scripts
 
-When Stage 2 (`generate`) or Stage 4 (`refine`) invokes a project script in Blender, the harness injects the following environment variables:
+When Stage 2 (`generate`) or Stage 4 (`refine`) invokes a project script, the harness injects the following environment variables. This holds both for host-side scripts (run as a subprocess) and for bpy scripts sent to Blender: those are sent with `send_blender_script`, which also sets `__file__` to the script path and `__name__ = "__main__"`. The full contract is built by `ProjectDefinition.harness_env()`.
 
 | Variable | Description |
 | :--- | :--- |
+| `HARNESS_PROJECT_NAME` / `HARNESS_PROJECT_DIR` | Project display name / absolute project root |
+| `HARNESS_REFERENCE_IMAGE` | Absolute path to the reference image |
 | `HARNESS_SPEC_DIR` | Absolute path to `projects/<project>/outputs/specs/` |
+| `HARNESS_MASTER_SPEC_JSON` | Absolute path to `master_3d_design_specification.json` |
+| `HARNESS_MATERIAL_MANIFEST` | Absolute path to `material_manifest.json` |
+| `HARNESS_REPORTS_DIR` | Absolute path to `projects/<project>/outputs/reports/` |
+| `HARNESS_COMPARISON_JSON` | Absolute path to `comparison_report.json` |
+| `HARNESS_MAX_ITERATIONS`, `HARNESS_CONVERGENCE_THRESHOLD`, `HARNESS_CIEDE2000_THRESHOLD` | Convergence settings |
+| `BLENDER_HOST`, `BLENDER_PORT`, `BLENDER_TIMEOUT` | Blender endpoint (lets host-side scripts reach the same Blender) |
 | `HARNESS_GEOM_JSON` | Absolute path to `geometry_design_doc.json` |
 | `HARNESS_COLOR_JSON` | Absolute path to `color_texture_design_doc.json` |
 | `HARNESS_RENDER_DIR` | Absolute path to `projects/<project>/outputs/renders/` |
@@ -214,10 +222,7 @@ The refinement engine (`harness/refiners/`) implements closed-loop proportional 
 
 ### Issue 1: `Could not connect to Blender at localhost:9876`
 - **Cause**: Blender is not running or the add-on server is not activated.
-- **Resolution**: Ensure Blender is launched and the add-on is enabled in `Edit > Preferences > Add-ons > 3D Gen: Blender MCP Connect`. If needed, run Blender headless:
-  ```powershell
-  blender --background --python harness/blender/addon.py
-  ```
+- **Resolution**: Ensure Blender is launched, the add-on **Interface: Blender MCP** is enabled in `Edit > Preferences > Add-ons`, and its server is started from the BlenderMCP sidebar panel ("Connect to MCP server"). Without installing, you can load the add-on for one session with `blender --python mcp_server/addon.py`, then start the server from the panel. Run `python -m harness doctor` to confirm the connection and version.
 
 ### Issue 2: Colors in Render Appear Too Bright / Washed Out
 - **Cause**: Blender's color management defaults to `AgX` or `Filmic`, applying nonlinear tone-mapping.

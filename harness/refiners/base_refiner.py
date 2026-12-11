@@ -130,14 +130,16 @@ class BaseRefinementEngine:
 
     def trigger_render(self, pass_num: int) -> str:
         """Trigger render in Blender and return path."""
-        from harness.blender.client import send_blender_code
+        from harness.blender.client import send_blender_code, is_error
         render_path = os.path.join(self.renders_dir, f"refine_pass_{pass_num}.png").replace("\\", "/")
         bpy_code = f"""
 import bpy
-bpy.context.scene.render.filepath = '{render_path}'
+bpy.context.scene.render.filepath = {render_path!r}
 bpy.ops.render.render(write_still=True)
 """
-        send_blender_code(bpy_code)
+        res = send_blender_code(bpy_code)
+        if is_error(res):
+            raise RuntimeError(f"Render for refine pass {pass_num} failed: {res.get('message')}")
         return render_path
 
     def evaluate_render(self, render_path: str) -> Dict[str, Any]:

@@ -2,7 +2,7 @@
 
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Antigravity](https://img.shields.io/badge/Editor-Antigravity-purple?logo=visual-studio-code&logoColor=white)](https://antigravity.google)
-[![Blender](https://img.shields.io/badge/Blender-4.0%2B-orange?logo=blender&logoColor=white)](https://www.blender.org/)
+[![Blender](https://img.shields.io/badge/Blender-3.6%20LTS%E2%80%935.x-orange?logo=blender&logoColor=white)](https://www.blender.org/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
 
 A production-grade, multi-modal **2D Reference Image to 3D Blender Reconstruction & Self-Refining Harness** with integrated **Model Context Protocol (MCP)** server for AI-driven 3D modeling in Google Antigravity.
@@ -50,8 +50,8 @@ Blender-MCP/
 │   │   ├── refiner_generator.py       # Spec-driven refiner synthesizer (zero hardcoding)
 │   │   └── template_refiner.py        # LLM generation blueprint for projects
 │   ├── blender/                       # Blender Communication Layer
-│   │   ├── client.py                  # Socket client (port 9876)
-│   │   └── addon.py                   # Blender MCP connect addon
+│   │   ├── client.py                  # Socket client (port 9876, NDJSON framing, error contract)
+│   │   └── compat.py                  # Blender 3.6–5.x compatibility helpers & version probe
 │   └── utils/                         # Shared Mathematics & Tools
 │       └── color_math.py              # Canonical sRGB ↔ XYZ ↔ Lab & CIEDE2000
 │
@@ -86,11 +86,11 @@ pip install -r requirements.txt
 ```
 
 ### 2. Configure Blender Add-on
-1. Open Blender (4.0+ recommended).
+1. Open Blender (3.6 LTS up to 5.x; check with `python -m harness doctor`).
 2. Go to `Edit > Preferences > Add-ons > Install...`.
-3. Select `mcp_server/addon.py` (or root `addon.py`).
-4. Enable **"3D Gen: Blender MCP Connect"**.
-5. Ensure the add-on server is running (defaults to `localhost:9876`).
+3. Select `mcp_server/addon.py`.
+4. Enable **"Interface: Blender MCP"**.
+5. Start the server from the BlenderMCP sidebar panel with "Connect to MCP server" (defaults to `localhost:9876`), then run `python -m harness doctor`.
 
 ### 3. Connect Antigravity MCP Server
 Add the following to your Antigravity MCP configuration (`mcp_config.json`):
@@ -100,7 +100,7 @@ Add the following to your Antigravity MCP configuration (`mcp_config.json`):
     "blender": {
       "command": "C:/Path/To/Your/python.exe",
       "args": [
-        "C:/Users/PC/myapps/Blender works/mcp_server/server.py"
+        "C:/path/to/blender_antigravity_mcp/mcp_server/server.py"
       ],
       "env": {
         "PYTHONUTF8": "1"
@@ -211,6 +211,7 @@ Creating a new reconstruction project is as simple as creating a directory under
      samples: 64
      padding_factor: 1.25
      camera_distance_factor: 3.2
+     timeout: 1800            # seconds for the whole multi-view render job
    ```
 3. Run the harness:
    ```bash
@@ -222,18 +223,29 @@ Creating a new reconstruction project is as simple as creating a directory under
 ## 🛠️ Testing & Quality Verification
 
 ```bash
-# Verify harness project discovery
-python -c "from harness.project_loader import discover_projects; print(discover_projects())"
+# Check the Blender connection and version support (3.6 LTS – 5.x)
+python -m harness doctor
 
-# Verify color math canonical functions
-python -c "from harness.utils.color_math import srgb_to_xyz, xyz_to_lab, compute_ciede2000; print('Color math OK')"
+# Unit tests (no Blender needed); Blender-side tests skip if Blender isn't reachable
+pytest
 
-# Verify stage execution
-python -m harness run bottle --stage analyze
+# Only the live Blender checks (Blender running with the add-on server started)
+pytest -m blender
 ```
+
+Tests marked `known_defect` are strict expected failures that document reviewed bugs
+scheduled in [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md); remove the marker together with the fix.
+
+### Connection settings
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `BLENDER_HOST` | `localhost` | Add-on server host |
+| `BLENDER_PORT` | `9876` | Add-on server port |
+| `BLENDER_TIMEOUT` | `60` | Seconds to wait for one command (capture uses `viewport_capture.timeout`, default 1800) |
 
 ---
 
 ## 📄 License & Credits
 
-Personal Use & Non-Commercial License. Strictly for personal, educational, and non-monetized hobbyist use. Commercial use, resale, and monetization are strictly prohibited. See [LICENSE](file:///C:/Users/PC/myapps/Blender%20works/LICENSE) for full legal terms.
+Personal Use & Non-Commercial License. Strictly for personal, educational, and non-monetized hobbyist use. Commercial use, resale, and monetization are strictly prohibited. See [LICENSE](LICENSE) for full legal terms.

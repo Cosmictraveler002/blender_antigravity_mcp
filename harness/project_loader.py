@@ -52,6 +52,38 @@ class ProjectDefinition:
         self.reports_dir = os.path.join(self.outputs_dir, "reports")
         self.textures_dir = os.path.join(self.outputs_dir, "textures")
 
+    def harness_env(self, config: Optional[HarnessConfig] = None) -> Dict[str, str]:
+        """
+        Environment contract for project scripts (see AGENT.md section 4).
+
+        The same dict is given to host-side scripts (subprocess environment) and
+        to bpy scripts sent to Blender (injected by ``send_blender_script``).
+        """
+        config = config or DEFAULT_CONFIG
+        convergence = self.convergence or config.convergence
+        env = {
+            "HARNESS_PROJECT_NAME": self.name,
+            "HARNESS_PROJECT_DIR": self.project_dir,
+            "HARNESS_REFERENCE_IMAGE": self.reference_image,
+            "HARNESS_SPEC_DIR": self.specs_dir,
+            "HARNESS_GEOM_JSON": os.path.join(self.specs_dir, "geometry_design_doc.json"),
+            "HARNESS_COLOR_JSON": os.path.join(self.specs_dir, "color_texture_design_doc.json"),
+            "HARNESS_MASTER_SPEC_JSON": os.path.join(self.specs_dir, "master_3d_design_specification.json"),
+            "HARNESS_MATERIAL_MANIFEST": os.path.join(self.specs_dir, "material_manifest.json"),
+            "HARNESS_RENDER_DIR": self.renders_dir,
+            "HARNESS_VIEWPORT_DIR": self.viewports_dir,
+            "HARNESS_REPORTS_DIR": self.reports_dir,
+            "HARNESS_TEXTURE_DIR": self.textures_dir,
+            "HARNESS_COMPARISON_JSON": os.path.join(self.reports_dir, "comparison_report.json"),
+            "HARNESS_MAX_ITERATIONS": str(convergence.max_iterations),
+            "HARNESS_CONVERGENCE_THRESHOLD": str(convergence.geometry_score_threshold * 100),
+            "HARNESS_CIEDE2000_THRESHOLD": str(convergence.ciede2000_threshold),
+            "BLENDER_HOST": config.blender.host,
+            "BLENDER_PORT": str(config.blender.port),
+            "BLENDER_TIMEOUT": str(config.blender.timeout),
+        }
+        return {k: str(v) for k, v in env.items()}
+
 
 def _resolve_path(project_dir: str, relative_path: str) -> str:
     """Resolve a path relative to the project directory."""
@@ -86,6 +118,9 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
 
     with open(manifest_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    if not isinstance(cfg, dict):
+        raise ValueError(f"project.yaml must be a mapping: {manifest_path}")
 
     # Validate required fields
     required_fields = ["name", "object_type", "reference_image"]
@@ -145,6 +180,7 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
             padding_factor=vp_cfg.get("padding_factor", DEFAULT_CONFIG.viewport.padding_factor),
             camera_distance_factor=vp_cfg.get("camera_distance_factor", DEFAULT_CONFIG.viewport.camera_distance_factor),
             include_gemini_analysis=vp_cfg.get("include_gemini_analysis", DEFAULT_CONFIG.viewport.include_gemini_analysis),
+            timeout=float(vp_cfg.get("timeout", DEFAULT_CONFIG.viewport.timeout)),
         )
 
     project = ProjectDefinition(

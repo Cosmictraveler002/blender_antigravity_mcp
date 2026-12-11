@@ -124,53 +124,50 @@ class BlenderMCPServer:
         print("Server thread stopped")
 
     def _handle_client(self, client):
-        """Handle connected client"""
+        """Handle connected client.
+
+        Framing: requests are newline-delimited JSON (one object per line).
+        Clients that send a bare JSON object without a newline are still
+        accepted. Every response is a JSON object followed by a newline.
+        """
         print("Client handler started")
         client.settimeout(None)  # No timeout
         buffer = b''
 
         try:
             while self.running:
-                # Receive data
                 try:
-                    data = client.recv(8192)
+                    data = client.recv(65536)
                     if not data:
                         print("Client disconnected")
                         break
-
                     buffer += data
-                    try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
 
-                        # Execute command in Blender's main thread
-                        def execute_wrapper():
+                    while True:
+                        nl = buffer.find(b'\n')
+                        if nl != -1:
+                            line = buffer[:nl]
+                            buffer = buffer[nl + 1:]
+                            if not line.strip():
+                                continue
                             try:
-                                response = self.execute_command(command)
-                                response_json = json.dumps(response)
-                                try:
-                                    client.sendall(response_json.encode('utf-8'))
-                                except:
-                                    print("Failed to send response - client disconnected")
-                            except Exception as e:
-                                print(f"Error executing command: {str(e)}")
-                                traceback.print_exc()
-                                try:
-                                    error_response = {
-                                        "status": "error",
-                                        "message": str(e)
-                                    }
-                                    client.sendall(json.dumps(error_response).encode('utf-8'))
-                                except:
-                                    pass
-                            return None
+                                command = json.loads(line.decode('utf-8'))
+                            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                                self._send_response(client, {"status": "error", "message": f"Malformed request: {e}"})
+                                continue
+                            self._schedule_command(client, command)
+                            continue
 
-                        # Schedule execution in main thread
-                        bpy.app.timers.register(execute_wrapper, first_interval=0.0)
-                    except json.JSONDecodeError:
-                        # Incomplete data, wait for more
-                        pass
+                        # Legacy clients: no newline framing. Only try to parse
+                        # once the buffer could hold a complete object.
+                        if buffer.rstrip().endswith(b'}'):
+                            try:
+                                command = json.loads(buffer.decode('utf-8'))
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                break  # Incomplete data, wait for more
+                            buffer = b''
+                            self._schedule_command(client, command)
+                        break
                 except Exception as e:
                     print(f"Error receiving data: {str(e)}")
                     break
@@ -182,6 +179,27 @@ class BlenderMCPServer:
             except:
                 pass
             print("Client handler stopped")
+
+    @staticmethod
+    def _send_response(client, response):
+        try:
+            client.sendall(json.dumps(response).encode('utf-8') + b'\n')
+        except Exception:
+            print("Failed to send response - client disconnected")
+
+    def _schedule_command(self, client, command):
+        """Execute a command on Blender's main thread and send the response."""
+        def execute_wrapper():
+            try:
+                response = self.execute_command(command)
+            except Exception as e:
+                print(f"Error executing command: {str(e)}")
+                traceback.print_exc()
+                response = {"status": "error", "message": str(e)}
+            self._send_response(client, response)
+            return None
+
+        bpy.app.timers.register(execute_wrapper, first_interval=0.0)
 
     def execute_command(self, command):
         """Execute a command in the main Blender thread"""
