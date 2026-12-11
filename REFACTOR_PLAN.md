@@ -1,0 +1,209 @@
+# Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
+
+**Status:** Draft for review
+**Branch:** `claude/repo-review-pipelines-4c1xoh`
+**Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
+
+---
+
+## 0. Guiding decisions
+
+1. **Measure first, then optimise.** Every stage gets synthetic fixtures with a known ground truth (for example, a numpy-drawn silhouette or a Blender cylinder of known radius) so it can be checked on its own. We don't rely on the comparator, which is currently unreliable, to tell us whether a stage works.
+2. **The alpha mask is the backbone artifact.** Stage 1 produces a matted RGBA cutout of the reference (`reference_rgba.png`) and per-component masks. Geometry, colour, texturing and comparison all read from these masks. The rectangles and equal-height bands used today go away.
+3. **Linear colour everywhere inside Blender.** JSON artifacts store both `srgb` (for display and comparison) and `linear` (for sockets). Only `linear` is ever written to a shader socket.
+4. **No object-specific code in `harness/`.** Bottle, house and tree logic moves to `projects/<name>/` hooks or is replaced by generic mask-based logic.
+5. **Every score is measured or absent.** No constant placeholder scores. A metric that cannot be computed is reported as `null` and left out of the aggregate.
+
+### Where tests run
+| Test type | Runs where |
+|---|---|
+| Pure Python (analyzers, colour maths, texture synthesis, scoring) | CI / any machine, `pytest` |
+| Blender-side (capture, node graphs, bake) | Your machine with Blender, `pytest -m blender` (skipped automatically when Blender isn't reachable) |
+
+---
+
+## Stage 0: Foundation (prerequisite, small)
+
+**Goal:** Make the plumbing trustworthy before touching algorithms.
+
+| # | Change | Files |
+|---|---|---|
+| 0.1 | Socket client: read timeout from `config.blender.timeout`, catch `socket.timeout`, return a structured error, and use length-prefixed or newline-delimited framing (matching change in the addon) | `harness/blender/client.py`, `mcp_server/addon.py` |
+| 0.2 | Pass harness context into Blender: prepend `HARNESS_*` values (and a fake `__file__`) to code sent over the socket, so direct bpy scripts receive the same contract as subprocess scripts | `harness/blender/client.py` (new `send_blender_script(path, env)`) |
+| 0.3 | Remove the committed Rodin key, dead `iterative_blender_loop.py`, root duplicates `addon.py` / `server.py`, broken `main.py` / `start_server.bat` paths, `legacy_src/` (or move it to an archive branch) | various |
+| 0.4 | Single version constant (`harness.__version__`) used everywhere | docs, reports |
+| 0.5 | Real test scaffold: `tests/harness/`, fixtures generator, `conftest.py` with a `blender` marker; move the MCP stdio experiments to `tests/mcp_protocol/` | `tests/` |
+
+**Acceptance:** `pytest` passes; a 5-minute dummy Blender job returns cleanly or times out with a readable error; `grep` finds no secrets or absolute user paths.
+
+---
+
+## Stage 1: Analyze (segmentation, geometry, semantics)
+
+**Problems fixed:** rectangle foreground masks; equal-height "component" bands; Gemini fallback cached as if it were real; structural analyzer running before any model exists; hardcoded fallback bbox.
+
+| # | Change |
+|---|---|
+| 1.1 | **Matting module** `harness/segmentation/matting.py`: produce `reference_rgba.png` with a soft alpha. Backends are pluggable: (a) use an existing alpha; (b) a local background-removal model (BiRefNet / rembg class); (c) the current GrabCut / Otsu path as a last resort. Record which backend ran and a confidence value. |
+| 1.2 | **Component masks** `harness/segmentation/components.py`: ask Gemini for per-component **bounding boxes** (structured output via `response_schema`), then refine each box into a pixel mask (SAM-class model, or GrabCut seeded by the box). Output `masks/<component_id>.png` and `component_masks.json`. Replaces `decompose_components` banding. |
+| 1.3 | Gemini client: API key in the `x-goog-api-key` header, `response_schema` instead of a schema pasted into the prompt, schema validation, and **never persist the fallback** (write it as `gemini_vision_analysis.fallback.json` with `"is_fallback": true`). |
+| 1.4 | Geometry analyzer reads the alpha mask; one radial profile definition (N levels, normalised to max width) shared with the comparator through `harness/geometry/profile.py`. |
+| 1.5 | Move `StructuralGeometryAnalyzer` out of Stage 1 into Capture/Compare (it profiles the *generated* mesh), and make it use the evaluated depsgraph mesh. |
+
+**Artifacts:** `reference_rgba.png`, `masks/*.png`, `component_masks.json`, `geometry_design_doc.json` (schema v5).
+**Acceptance:** On synthetic images (drawn shapes on plain and textured backgrounds): mask IoU ≥ 0.97 against ground truth; radial profile MAE ≤ 1 px; component masks don't overlap more than 2%. On the existing bottle reference, run a visual check of the mask overlay.
+
+---
+
+## Stage 2: Materials and textures (BSDF and the alpha-based texture pipeline)
+
+This is where your proposal goes. See §9 for my assessment.
+
+**Problems fixed:** sRGB values in linear sockets; inverted tint mix; colours sampled from fake regions; roughness estimate discarded; bad PBR matching; DirectX normals not flipped; AO and displacement unwired; corrupt cache files; weak procedural fallback.
+
+### 2A. Photometric normalisation (needed by everything else)
+- White balance and exposure from the background / grey-world on the non-object pixels (alpha = 0), with an optional grey-card override in `project.yaml`.
+- Specular mask (existing HSV rule, but only inside the component mask).
+- Optional de-lighting: plug-in interface for an intrinsic-decomposition model. Off by default; the simple path is "median of diffuse pixels after white balance".
+- Output per component: `albedo_srgb`, `albedo_linear`, `roughness_estimate` (from highlight size and spread, not gradient energy), `metallic_hint`, plus a confidence value for each.
+
+### 2B. Alpha-derived textures (new main path)
+For each component mask, classify the surface region into:
+1. **Unique detail** (labels, logos, printed text, decals): extract an RGBA **decal** (photo pixels + mask alpha), rectify it if the profile says the surface is curved (cylindrical unwrap using the Stage 1 radial profile), and dilate edge colour to avoid halos.
+2. **Repeating material** (wood, fabric, coating): take the largest clean diffuse patch, rectify it, and make it **tileable** (image quilting / patch-based synthesis in-house; AI seamless generation as an optional backend). Derive roughness and normal maps from it (high-pass height → normal; luminance variance → roughness modulation, centred on the 2A roughness estimate).
+3. **Uniform** (plain paint, plastic): no image; flat linear albedo plus scalar roughness.
+
+### 2C. PBR library as a secondary source
+- Use PolyHaven / ambientCG **only for micro-detail maps** (normal, roughness, AO) when 2B can't derive good ones, and for categories the photo can't show (for example, metal anisotropy).
+- Re-rank candidates by keyword score **plus** the ΔE between the candidate's mean albedo and the 2A albedo; require both a keyword and a colour threshold.
+- Atomic downloads (temp file then rename), flip green for `nor_dx`, wire AO and displacement, and handle ARM and metal maps.
+
+### 2D. Node graph builder (rewrite)
+- Layered graph: `Base (tileable or flat) → Decal layers (Mix, factor = decal alpha) → Principled BSDF`.
+- Albedo normalisation instead of multiply-tint: `tex / mean(tex) * target_linear`.
+- Sockets looked up by name and type, never by index; Blender 4.x and 3.6 tested.
+- UV-less fallback: box / triplanar projection when the mesh has no UV map; texture scale from real-world size.
+
+**Artifacts:** `material_manifest.json` (schema v2: per component `source: alpha_tile | decal | flat | library`, maps, linear albedo, confidences), `textures/<component>/{albedo,roughness,normal}.png`, `textures/<component>/decals/*.png`.
+**Acceptance:**
+- Unit: sRGB↔linear round-trip; tileability check (seam ΔE across wrap edge ≤ 2); albedo normalisation reproduces the target mean within ΔE ≤ 1.
+- Blender: render a flat-lit plane with each material; measured mean colour within ΔE₀₀ ≤ 2 of `albedo_srgb` under the Standard view transform.
+
+---
+
+## Stage 3: Generate
+
+| # | Change |
+|---|---|
+| 3.1 | After the project script runs, the harness itself sets the colour management (Standard, look None), applies `material_manifest.json` through the 2D builder (opt-out flag), and renders `initial_render.png` with a **reference-matched camera** (see 4.4). |
+| 3.2 | Project scripts receive the full env contract (from 0.2), including `HARNESS_VIEWPORT_DIR` and `HARNESS_MATERIAL_MANIFEST`. |
+| 3.3 | Objects created by the project are tagged (custom property `harness_role = "subject"` or a `Subject` collection) so later stages stop guessing by name. |
+
+**Acceptance:** `initial_render.png` exists after the stage; the scene has the Standard view transform; every subject object has the tag.
+
+---
+
+## Stage 4: Capture (camera pipeline)
+
+| # | Change |
+|---|---|
+| 4.1 | Subject set from the Stage 3 tag (name heuristics only as a fallback); bbox from evaluated geometry. |
+| 4.2 | **Ortho framing per view:** project the bbox corners into the view plane, take width and height, and set `ortho_scale = max(w, h·aspect_x/aspect_y) · padding` with the correct `sensor_fit`. |
+| 4.3 | **Perspective framing per view:** distance from FOV, `d = r·padding / sin(min(h_fov, v_fov)/2)`; set `clip_start` / `clip_end` relative to `d` and `r`; drop the 0.5 and 0.1 minimum clamps. |
+| 4.4 | **Reference camera estimation:** estimate elevation and focal length from the reference (rim ellipse ratio for rotational objects, or a user value in `project.yaml`), creating a `reference` view used by Generate and Compare. |
+| 4.5 | Lighting: replace the fixed 50 W point headlight with a camera-aligned sun (distance-independent), on only for the silhouette pass; render a separate unlit or flat-lit **albedo pass** (Emission or Diffuse Color AOV) for colour checks. |
+| 4.6 | Restore *all* modified scene state (filepath, format, colour mode, engine settings). |
+| 4.7 | Long-job protocol: the capture returns a job id at once; the client polls for progress, so long renders don't hit the socket timeout. |
+| 4.8 | Replace the always-passing symmetry metrics: bilateral symmetry = IoU(front, mirror(front) around the projected centre); keep the opposite-view IoU only as a **capture sanity check** (it should be about 100%; lower means a camera bug). |
+| 4.9 | Single source of truth for the view list (`harness/capture/views.py`); contact sheet shows real counts and status. |
+
+**Acceptance (Blender):** With test objects that are tall, wide, tiny (1 cm) and huge (200 m): zero clipped views, subject fill between 35% and 85% of the frame in every view; scene state identical before and after (diffed); a capture of 14 views at 64 spp finishes without a timeout.
+
+---
+
+## Stage 5: Compare
+
+| # | Change |
+|---|---|
+| 5.1 | Delete the bottle-specific landmark code. Compare **mask vs. mask** (reference alpha against reference-camera render alpha): silhouette IoU, radial-profile MAE (shared module from 1.4), contour distance. |
+| 5.2 | Per-component colour: ΔE₀₀ between the reference albedo (2A) and the render's albedo pass inside each component mask, projected through the reference camera. Also a per-pixel ΔE heatmap. |
+| 5.3 | Texture similarity: per-component SSIM / LBP-histogram distance between the reference crop and the render crop, replacing the constant 90. |
+| 5.4 | Recommendations become **typed errors**, not prose: `{component, kind: scale_z | radius_profile | albedo | roughness, measured, target, error}`. |
+| 5.5 | Component fidelity via Gemini: generic over the component list, results kept separate and never mixed into the numeric score; no fake fallback report. |
+
+**Acceptance:** Synthetic pairs with known perturbations (radius +10%, albedo +ΔE 5) produce the expected errors within ±10%; identical inputs give a perfect score; no constants remain in the scoring code (lint test).
+
+---
+
+## Stage 6: Refine (closed loop)
+
+| # | Change |
+|---|---|
+| 6.1 | Each pass: apply → render (reference camera + albedo pass) → compare → **write the new report** → next pass reads it. Pass 0 is a baseline evaluation with no changes. |
+| 6.2 | Controller works on typed errors: `x_{k+1} = x_k + Kp·e_k` in linear colour space and in object-local scale, with clamping; keep the best pass and roll back if the score drops. |
+| 6.3 | Generic actuators driven by tags and manifest: component → object(s) → material(s) mapping recorded in Stage 3, so generated refiners don't guess names. |
+| 6.4 | Analyze never overwrites a user's refiner or rewrites `project.yaml`; the generated refiner goes to `scripts/refine_generated.py` only when none is configured. |
+| 6.5 | Convergence uses the configured thresholds (ΔE, geometry, SSIM) per metric, not one blended score. |
+
+**Acceptance (Blender):** Start from a cylinder with radius ×1.2 and wrong albedo; the loop converges below thresholds in ≤ 6 passes with monotonic or rolled-back scores.
+
+---
+
+## Stage 7: Report
+
+- Read the keys that Stages 5 and 6 actually write (shared schema module); per-metric pass/fail from configured thresholds; recommendations rendered as tables; embed the ΔE heatmap, mask overlays, contact sheet and texture sources (which component used alpha-tile, decal, flat or library).
+
+**Acceptance:** Golden-file test of `final_report.md` from fixture JSONs.
+
+---
+
+## 8. Proposed order and rough size
+
+| Order | Stage | Size | Blender needed |
+|---|---|---|---|
+| 1 | 0 Foundation | S | Partly |
+| 2 | 1 Analyze | M | No |
+| 3 | 2 Materials and textures | L | Partly |
+| 4 | 3 Generate | S | Yes |
+| 5 | 4 Capture | M | Yes |
+| 6 | 5 Compare | M | No (fixtures) |
+| 7 | 6 Refine | M | Yes |
+| 8 | 7 Report | S | No |
+
+Stages 1, 2 and 5 can be tested completely without Blender, so most of the work can be checked here; the Blender acceptance runs need your machine.
+
+---
+
+## 9. Assessment of the proposal: alpha-channel images as the texture source
+
+**Proposal (as I understand it):** Instead of relying mainly on matched PBR library sets, cut the object out of the reference with an alpha matte and build the textures from those cutout images (plus AI image tools where useful), using the alpha as the mask.
+
+### Verdict: yes, as the primary path, with the library kept for micro-detail.
+
+**Why it's better**
+- **Consistency.** Every component's colour comes from the same photo, under the same white balance and exposure, so the materials agree with each other and with the reference. Today's inconsistency comes mostly from loose keyword matching pulling textures with unrelated colours and scales.
+- **Fidelity.** Labels, logos, printed text and unique wear can't come from a library at all; RGBA decals capture them directly, and the alpha gives exact edges.
+- **One mask for everything.** The same alpha drives segmentation, colour sampling, texture extraction and comparison, which removes a whole class of the current bugs (rectangles, fake bands, background contamination).
+- **Measurable.** Because texture and reference come from the same pixels, the compare stage can check textures per pixel inside the masks.
+
+**What it doesn't solve (and how the plan handles it)**
+| Limitation | Mitigation in plan |
+|---|---|
+| Lighting and shadows are baked into photo pixels | 2A white balance and exposure normalisation, specular masking, optional de-lighting plug-in |
+| One view shows only the front; the back is unseen | Tileable synthesis from visible patches for repeating surfaces; flat albedo for uniform ones; library or AI generation only to fill gaps |
+| Curvature and perspective distort surface detail | Rectify using the Stage 1 radial profile (cylindrical unwrap) and the estimated reference camera |
+| Photos don't contain roughness, normal or metallic data | Derive from the albedo tile (height → normal, variance → roughness) around the measured scalar; library maps as a fallback |
+| Limited resolution for close-ups | Upscaling backend optional; tileable synthesis can output at any size |
+| Alpha edge halos in mip-maps | Edge-colour dilation and premultiplied-alpha handling when writing decals |
+
+**On "new tech" (AI image generation):** It's useful for two narrow jobs: making a crop seamless/tileable, and filling texture the photo never shows. It shouldn't be the main source, because generated pixels drift from the reference, which is exactly the inconsistency we're trying to remove. Every AI backend sits behind an interface, is off by default, and its outputs are labelled `source: generated` in the manifest so the compare stage can tell them apart.
+
+---
+
+## 10. Decisions needed from you
+
+1. **Matting / segmentation backend:** OK to add a local model dependency (BiRefNet- or SAM-class, PyTorch, about 0.5–2 GB of weights), or keep it optional and stay with GrabCut by default?
+2. **AI texture generation:** which provider, if any, should the optional backend target first?
+3. **Blender version floor:** 4.2 LTS only, or keep 3.6 support?
+4. **Legacy code:** delete `legacy_src/` and root duplicates, or move them to an archive branch?
+5. **Project-specific logic:** is the bottle project the main test case? Its landmark code would move to `projects/bottle/hooks.py`.
