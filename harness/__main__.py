@@ -135,6 +135,24 @@ def cmd_doctor(args):
         sys.exit(1)
 
 
+def cmd_benchmark(args):
+    """Run the benchmark measurements for a project and write benchmark.json."""
+    from harness.benchmark import run_benchmark
+    project = load_project(args.project)
+    report = run_benchmark(project, out_dir=args.out)
+    s1 = report["stage1"]
+    print(f"Benchmark ({project.name}) -> {report['_path']}")
+    for name, v in s1["views"].items():
+        iou = v["hand_checked_iou"]
+        print(f"  {name:10s} {v['backend']:9s} conf={v['confidence']:.3f} bbox={v['bbox_xywh']} "
+              f"label_clear={v['label_corner_clear']} iou={'n/a' if iou is None else iou}")
+    c = s1["components"]
+    print(f"  components: {c['localized']}/{c['count']} localized ({c['analysis_mode']}), "
+          f"raw overlap {c['raw_overlap_fraction_of_object']}, unassigned {c['unassigned_fraction']}")
+    if c["empty_after_refinement"]:
+        print(f"  boxes that miss the object: {', '.join(c['empty_after_refinement'])}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="harness",
@@ -163,6 +181,12 @@ def main():
     # doctor
     doctor_parser = subparsers.add_parser("doctor", help="Check Blender connection and version support")
     doctor_parser.set_defaults(func=cmd_doctor)
+
+    # benchmark
+    bench_parser = subparsers.add_parser("benchmark", help="Measure the refactor benchmarks on a project")
+    bench_parser.add_argument("project", help="Project name (the main benchmark is nexus_camera)")
+    bench_parser.add_argument("--out", default=None, help="Output folder (default: the project's reports folder)")
+    bench_parser.set_defaults(func=cmd_benchmark)
 
     args = parser.parse_args()
     if not args.command:

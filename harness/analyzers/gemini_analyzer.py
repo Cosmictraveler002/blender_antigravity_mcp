@@ -1,25 +1,25 @@
 """
 Gemini Vision Semantic Analyzer
-=================================
-Extracts high-level semantic descriptors from reference imagery:
-  - Component breakdown (categories, surface finishes, roughness, metallic)
-  - PBR texture search keywords (for PolyHaven & ambientCG querying)
-  - Typography & branding (text strings, fonts, orientation, placement)
-  - Recommended studio lighting and environment HDRI
+===============================
+Extracts semantic descriptors from the reference image:
+  - Components with a coarse box each (``box_2d`` = [ymin, xmin, ymax, xmax]
+    in 0..1000), categories, finishes, roughness/metallic estimates
+  - PBR search keywords, typography and labels, lighting
 
-Dual-Execution Model:
-  1. Agent/Interactive Mode: Reads pre-generated or agent-seeded vision analysis
-     from projects/<project>/outputs/specs/gemini_vision_analysis.json.
-  2. Standalone API Mode: Directly queries Google Gemini Vision REST API
-     if GEMINI_API_KEY or GOOGLE_API_KEY is available.
+Sources, in order:
+  1. An existing ``gemini_vision_analysis.json`` written by the API or by an
+     agent (``decomposition_mode`` "gemini_api" / "multimodal_agent").
+  2. The Gemini API (structured output, key in a header) when
+     GEMINI_API_KEY / GOOGLE_API_KEY is set. Responses are validated.
+  3. A classical CV fallback. It is returned with ``is_fallback: true`` and
+     the caller writes it to ``gemini_vision_analysis.fallback.json``, never
+     over the real analysis file.
 """
 
 import os
 import sys
 import json
-import base64
-import urllib.request
-import urllib.error
+import re
 from typing import Dict, Any, Optional, List
 
 import cv2
@@ -28,33 +28,40 @@ import numpy as np
 from harness.utils.optical_material_math import (
     estimate_physical_roughness, estimate_physical_metallic
 )
+from harness.utils import gemini_client
 
+
+BOX_2D_SCHEMA = {
+    "type": "array",
+    "description": "Tight box around the component: [ymin, xmin, ymax, xmax], integers 0..1000 relative to the image",
+    "items": {"type": "integer"},
+    "minItems": 4,
+    "maxItems": 4,
+}
 
 GEMINI_ANALYSIS_SCHEMA = {
     "type": "object",
     "properties": {
         "object_summary": {"type": "string"},
-        "object_type": {"type": "string"},
+        "object_type": {"type": "string", "description": "Short lowercase noun, e.g. camera, bottle, can, mug"},
         "components": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
-                    "component_id": {"type": "string"},
+                    "component_id": {"type": "string", "description": "snake_case, unique"},
                     "display_name": {"type": "string"},
                     "category": {"type": "string"},
                     "sub_category": {"type": "string"},
                     "visual_description": {"type": "string"},
-                    "pbr_material_keywords": {
-                        "type": "array",
-                        "items": {"type": "string"}
-                    },
-                    "color_hex": {"type": "string"},
+                    "box_2d": BOX_2D_SCHEMA,
+                    "pbr_material_keywords": {"type": "array", "items": {"type": "string"}},
+                    "color_hex": {"type": "string", "description": "#RRGGBB as seen in the image"},
                     "estimated_roughness": {"type": "number"},
                     "estimated_metallic": {"type": "number"},
                     "normal_intensity": {"type": "number"}
                 },
-                "required": ["component_id", "category", "pbr_material_keywords", "color_hex"]
+                "required": ["component_id", "category", "box_2d", "pbr_material_keywords", "color_hex"]
             }
         },
         "typography_and_labels": {
@@ -64,6 +71,7 @@ GEMINI_ANALYSIS_SCHEMA = {
                 "properties": {
                     "text": {"type": "string"},
                     "target_component": {"type": "string"},
+                    "box_2d": BOX_2D_SCHEMA,
                     "placement": {"type": "string"},
                     "orientation": {"type": "string"},
                     "font_style": {"type": "string"},
@@ -77,180 +85,190 @@ GEMINI_ANALYSIS_SCHEMA = {
             "type": "object",
             "properties": {
                 "recommended_hdri_type": {"type": "string"},
-                "recommended_hdri_keywords": {
-                    "type": "array",
-                    "items": {"type": "string"}
-                },
+                "recommended_hdri_keywords": {"type": "array", "items": {"type": "string"}},
                 "key_light_direction": {"type": "string"}
             }
         }
     },
-    "required": ["object_summary", "components", "typography_and_labels"]
+    "required": ["object_summary", "object_type", "components", "typography_and_labels"]
 }
+
+VISION_PROMPT = (
+    "Analyze this product reference image for 3D reconstruction in Blender. "
+    "List every visually distinct physical component (body, grip, lens barrel, glass, screen, "
+    "cap, label, buttons grouped where small). For each give a tight box_2d "
+    "[ymin, xmin, ymax, xmax] on a 0-1000 scale, its material category, the colour as seen, "
+    "roughness and metallic estimates in 0..1, and PBR library search keywords. "
+    "Boxes of parts in front (a lens in front of a body) should cover only that part. "
+    "Also list all visible text and logos with exact text, the component they are on, "
+    "a box_2d, orientation and font style, and the studio lighting."
+)
+
+_HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_ID = re.compile(r"^[a-z0-9][a-z0-9_]*$")
+
+
+def validate_analysis(data: Dict[str, Any]) -> List[str]:
+    """Problems with an analysis document; empty list means usable."""
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return ["analysis is not an object"]
+    comps = data.get("components")
+    if not isinstance(comps, list) or not comps:
+        return ["no components"]
+    seen = set()
+    for i, c in enumerate(comps):
+        cid = c.get("component_id")
+        where = f"components[{i}]"
+        if not isinstance(cid, str) or not cid:
+            errors.append(f"{where}: missing component_id")
+            continue
+        if cid in seen:
+            errors.append(f"{where}: duplicate component_id '{cid}'")
+        seen.add(cid)
+        hx = c.get("color_hex")
+        if hx is not None and not (isinstance(hx, str) and _HEX.match(hx)):
+            errors.append(f"{cid}: color_hex '{hx}' is not #RRGGBB")
+        for key in ("estimated_roughness", "estimated_metallic"):
+            v = c.get(key)
+            if v is not None and not (isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0):
+                errors.append(f"{cid}: {key} {v!r} outside 0..1")
+        box = c.get("box_2d", c.get("bounding_box"))
+        if box is not None:
+            ok = (isinstance(box, (list, tuple)) and len(box) == 4
+                  and all(isinstance(v, (int, float)) for v in box))
+            if ok:
+                ymin, xmin, ymax, xmax = box
+                ok = 0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000
+            if not ok:
+                errors.append(f"{cid}: box_2d {box!r} is not [ymin, xmin, ymax, xmax] within 0..1000")
+    return errors
+
+
+def is_fallback(data: Dict[str, Any]) -> bool:
+    return bool(data.get("is_fallback")) or data.get("decomposition_mode") == "classical_cv_fallback"
+
+
+def normalize_component_ids(data: Dict[str, Any]) -> None:
+    """snake_case ids, made unique; keeps the original as display_name."""
+    used = set()
+    for c in data.get("components", []):
+        raw = str(c.get("component_id") or c.get("display_name") or "component")
+        cid = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_") or "component"
+        base, k = cid, 2
+        while cid in used:
+            cid = f"{base}_{k}"
+            k += 1
+        used.add(cid)
+        c.setdefault("display_name", raw.replace("_", " ").title())
+        c["component_id"] = cid
 
 
 class GeminiVisionAnalyzer:
     """Multi-modal vision analyzer for extracting semantic material and textual descriptors."""
 
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.0-flash"):
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.model_name = model_name
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+        self.api_key = api_key if api_key is not None else gemini_client.api_key()
+        self.model_name = gemini_client.model_name(model_name)
+        self.last_errors: List[str] = []
 
     def analyze(self, image_path: str, existing_spec_path: Optional[str] = None) -> Dict[str, Any]:
         """
-        Analyze reference image or load existing agent-seeded analysis.
-
-        Args:
-            image_path: Path to the reference image.
-            existing_spec_path: Optional path to pre-existing gemini_vision_analysis.json.
-
-        Returns:
-            Dict conforming to GEMINI_ANALYSIS_SCHEMA.
+        Return the analysis for ``image_path``: an existing valid analysis,
+        else a fresh Gemini API result, else the classical fallback (marked
+        ``is_fallback: true``). The caller decides where to write it.
         """
         image_path = os.path.abspath(image_path)
         if not os.path.isfile(image_path):
             raise FileNotFoundError(f"Reference image not found: {image_path}")
 
-        # 1. Check if agent-seeded semantic analysis already exists
         if existing_spec_path and os.path.isfile(existing_spec_path):
             try:
                 with open(existing_spec_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if self._validate_analysis(data):
+                problems = validate_analysis(data)
+                if is_fallback(data):
+                    print(f"[GeminiVision] Ignoring {existing_spec_path}: it holds a fallback, not a real analysis")
+                elif problems:
+                    print(f"[GeminiVision] Ignoring {existing_spec_path}: " + "; ".join(problems[:5]))
+                else:
                     mode = data.get("decomposition_mode", "agent_seeded")
-                    print(f"[GeminiVision] Validated semantic vision analysis loaded from: {existing_spec_path} (mode: {mode})")
+                    print(f"[GeminiVision] Using existing analysis {existing_spec_path} (mode: {mode})")
                     return data
-            except Exception as e:
+            except (OSError, json.JSONDecodeError) as e:
                 print(f"[GeminiVision] Warning reading existing spec: {e}")
 
-        # 2. If API key is available, call Gemini API
         if self.api_key:
             print(f"[GeminiVision] Calling Gemini API ({self.model_name}) for image analysis...")
             try:
                 result = self._call_gemini_api(image_path)
                 if result:
                     return result
-            except Exception as e:
+            except gemini_client.GeminiError as e:
                 print(f"[GeminiVision] WARNING: Gemini API call failed: {e}")
         else:
-            print("[GeminiVision] NOTICE: No GEMINI_API_KEY or GOOGLE_API_KEY detected in environment.")
+            print("[GeminiVision] NOTICE: No GEMINI_API_KEY or GOOGLE_API_KEY in the environment.")
 
-        # Emit prompt template file for multimodal AI agent seeding
         if existing_spec_path:
             prompt_dir = os.path.dirname(existing_spec_path)
             os.makedirs(prompt_dir, exist_ok=True)
             prompt_file = os.path.join(prompt_dir, "multimodal_vision_prompt.md")
-            try:
-                clean_prompt = self.get_vision_prompt(image_path)
-                with open(prompt_file, "w", encoding="utf-8") as pf:
-                    pf.write(clean_prompt)
-                print(f"[GeminiVision] Clean multimodal vision prompt exported for AI agent -> {prompt_file}")
-            except Exception as e:
-                pass
+            with open(prompt_file, "w", encoding="utf-8") as pf:
+                pf.write(self.get_vision_prompt(image_path))
+            print(f"[GeminiVision] Prompt for a manual or agent analysis -> {prompt_file}")
 
-        # 3. Fallback: synthesize baseline descriptors from image
         print("!" * 76)
-        print("[GeminiVision] WARNING: Falling back to Classical CV Decomposition.")
-        print("  Semantic vision analysis was NOT performed (API key unavailable or API call failed).")
-        print("  As an agentic multimodal model, you can view the reference image and save")
-        print(f"  a high-fidelity 'gemini_vision_analysis.json' to {existing_spec_path or 'specs'}.")
+        print("[GeminiVision] WARNING: using the classical CV fallback (no semantic analysis).")
+        print("  To get a real analysis, set GEMINI_API_KEY, or have an agent answer the")
+        print(f"  exported prompt and save gemini_vision_analysis.json in {os.path.dirname(existing_spec_path or '') or 'the specs folder'}.")
         print("!" * 76)
         return self._generate_fallback_analysis(image_path)
 
     def get_vision_prompt(self, image_path: str) -> str:
-        """Returns clean multimodal prompt and schema for an agent or direct API invocation."""
+        """Prompt and schema for an agent or a manual run."""
         return (
             "# Multimodal Vision Reference Analysis Prompt\n\n"
             f"**Target Image**: `{image_path}`\n\n"
-            "## Instructions for Multimodal Model:\n"
-            "Analyze this 3D product reference photograph for automated 3D reconstruction in Blender.\n"
-            "Identify all physical components, materials, surface finishes, PBR search keywords for PolyHaven/ambientCG,\n"
-            "all visible text/branding typography with exact text, orientation, and font style, and studio lighting setup.\n"
-            "Set `decomposition_mode`: 'multimodal_agent' and `decomposition_confidence`: 'high'.\n\n"
-            "## Target Output Schema (JSON):\n"
+            "## Instructions\n"
+            + VISION_PROMPT + "\n\n"
+            "Set `decomposition_mode` to 'multimodal_agent' and `decomposition_confidence` to 'high'. "
+            "Save the answer as `gemini_vision_analysis.json` next to this file.\n\n"
+            "## Output Schema (JSON)\n"
             "```json\n"
             + json.dumps(GEMINI_ANALYSIS_SCHEMA, indent=2)
             + "\n```\n"
         )
 
     def generate_project_objective(self, project_or_dir: Any, gemini_doc: Optional[Dict[str, Any]] = None) -> str:
-        """
-        Synthesize a project-specific objective script inheriting from the root BaseObjective
-        based on this analyzer's vision analysis.
-        """
+        """Synthesize a project objective script from this analysis (see ObjectiveGenerator)."""
         from harness.analyzers.objective_generator import ObjectiveGenerator
         return ObjectiveGenerator.generate_project_objective(project_or_dir, gemini_doc=gemini_doc)
 
-
     def _call_gemini_api(self, image_path: str) -> Optional[Dict[str, Any]]:
-        """Query the Gemini REST API with image and structured prompt."""
-        with open(image_path, "rb") as f:
-            img_bytes = f.read()
-
-        b64_img = base64.b64encode(img_bytes).decode("utf-8")
-        ext = os.path.splitext(image_path)[1].lower()
-        mime_type = "image/jpeg" if ext in [".jpg", ".jpeg"] else "image/png"
-
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={self.api_key}"
-
-        prompt = (
-            "Analyze this 3D product reference photograph for automated 3D reconstruction in Blender. "
-            "Identify all physical components, materials, surface finishes, PBR search keywords for PolyHaven/ambientCG, "
-            "all visible text/branding typography with exact text, orientation, and font style, and studio lighting setup. "
-            "Respond ONLY with valid JSON matching this exact schema: "
-            + json.dumps(GEMINI_ANALYSIS_SCHEMA)
+        """Structured-output Gemini call; returns None if the answer fails validation."""
+        parsed, meta = gemini_client.generate_json(
+            VISION_PROMPT, [image_path], schema=GEMINI_ANALYSIS_SCHEMA,
+            model=self.model_name, key=self.api_key,
         )
-
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inline_data": {
-                                "mime_type": mime_type,
-                                "data": b64_img
-                            }
-                        }
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "response_mime_type": "application/json"
-            }
-        }
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
-        )
-
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            resp_data = json.loads(resp.read().decode("utf-8"))
-
-        text_content = resp_data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = json.loads(text_content)
+        normalize_component_ids(parsed)
+        problems = validate_analysis(parsed)
+        self.last_errors = problems
+        if problems:
+            print("[GeminiVision] WARNING: Gemini answer failed validation: " + "; ".join(problems[:5]))
+            return None
         parsed["decomposition_mode"] = "gemini_api"
         parsed["decomposition_confidence"] = "high"
+        parsed["is_fallback"] = False
+        parsed["analysis_meta"] = {"model": meta.get("model"), "usage": meta.get("usage", {}),
+                                   "source_image": os.path.basename(image_path)}
         for c in parsed.get("components", []):
-            c.setdefault("metallic_confidence", "high")
-            c.setdefault("roughness_confidence", "high")
+            c.setdefault("metallic_confidence", "medium")
+            c.setdefault("roughness_confidence", "medium")
         return parsed
 
     def _validate_analysis(self, data: Dict[str, Any]) -> bool:
-        """Quick check for required schema keys and reject legacy ungrounded fallbacks."""
-        if not ("components" in data and len(data.get("components", [])) > 0):
-            return False
-        # Reject legacy ungrounded hardcoded dark grey #202022 fallback (PIPELINE_SOLUTIONS_SPEC.md § 4.1)
-        comps = data.get("components", [])
-        if len(comps) == 1 and comps[0].get("color_hex", "").upper() == "#202022":
-            return False
-        # Reject previous classical fallback so true semantic vision analysis (API or multimodal agent) takes precedence
-        if data.get("decomposition_mode") == "classical_cv_fallback":
-            return False
-        return True
+        """Kept for callers of the old API: usable and not a fallback."""
+        return not validate_analysis(data) and not is_fallback(data)
 
     def _generate_fallback_analysis(self, image_path: str) -> Dict[str, Any]:
         """
@@ -267,6 +285,8 @@ class GeminiVisionAnalyzer:
                 "object_summary": f"Reconstruction target: {base_name}",
                 "object_type": "object",
                 "decomposition_mode": "classical_cv_fallback",
+                "decomposition_confidence": "low",
+                "is_fallback": True,
                 "components": [
                     {
                         "component_id": "primary_body",
@@ -292,11 +312,12 @@ class GeminiVisionAnalyzer:
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
         h, w = img_rgb.shape[:2]
 
-        # 1. Silhouette Extraction via GeometryAnalyzer (consistent foreground + dark base extension)
-        from harness.analyzers.geometry_analyzer import GeometryAnalyzer
-        ga = GeometryAnalyzer(image_path)
-        thresh = ga.segment_foreground()
-        bx, by, bw, bh, cx, cy = ga.extract_bounds_and_center(thresh)
+        # 1. Silhouette from the shared matting step
+        from harness.segmentation.matting import matte
+        mres = matte(img_bgr)
+        thresh = mres.mask()
+        box = mres.bbox() or (0, 0, w, h)
+        bx, by, bw, bh = box
 
         # 2. Curvature Inflection Slicing on radial profile
         y_top = max(0, by)
@@ -361,34 +382,10 @@ class GeminiVisionAnalyzer:
             else:
                 tier_bounds = [(y_top, y_bot)]
         else:
-            # General object: 2nd derivative of profile / inflection point slicing
-            if len(widths) >= 5:
-                d1 = np.gradient(widths)
-                d2 = np.gradient(d1)
-                curvature = np.abs(d2)
-                tau_curv = float(np.mean(curvature) + 0.8 * np.std(curvature))
-                peak_indices = [
-                    i for i in range(2, len(widths) - 2)
-                    if curvature[i] > tau_curv and curvature[i] > curvature[i-1] and curvature[i] > curvature[i+1]
-                ]
-            else:
-                peak_indices = []
-
-            filtered_peaks = []
-            min_dist = max(3, int(num_slices * 0.12))
-            for p in peak_indices:
-                if not filtered_peaks or (p - filtered_peaks[-1]) >= min_dist:
-                    filtered_peaks.append(p)
-
-            # Build structural tiers
-            last_y = y_top
-            for p in filtered_peaks:
-                py = int(slice_ys[p])
-                if py - last_y >= 10:
-                    tier_bounds.append((last_y, py))
-                    last_y = py
-            if y_bot - last_y >= 10 or not tier_bounds:
-                tier_bounds.append((last_y, y_bot))
+            # Not a turned/cylindrical shape: horizontal tiers would be
+            # invented, so the fallback reports one component for the whole
+            # object and leaves the breakdown to a real analysis.
+            tier_bounds = [(y_top, y_bot)]
 
         # 3. Image-Grounded Color & Roughness Extraction per tier (Top-to-Bottom order)
         gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
@@ -427,9 +424,11 @@ class GeminiVisionAnalyzer:
                 if cat in ["substrate", "decal_layer"]:
                     # Delight substrate: isolate clean background albedo from printed dark artwork/ink
                     lum = 0.2126 * fg_px[:, 0] + 0.7152 * fg_px[:, 1] + 0.0722 * fg_px[:, 2]
+                    med_rgb = np.median(fg_px, axis=0).astype(int)
                     if np.std(lum) > 25.0:
                         bright_mask = (lum >= np.percentile(lum, 60)) & (lum <= np.percentile(lum, 92))
-                        med_rgb = np.median(fg_px[bright_mask], axis=0).astype(int) if np.any(bright_mask) else np.median(fg_px, axis=0).astype(int)
+                        if np.any(bright_mask):
+                            med_rgb = np.median(fg_px[bright_mask], axis=0).astype(int)
                     est_roughness = round(estimate_physical_roughness(crop_rgb=crop), 2)
                     est_metallic = round(estimate_physical_metallic(crop_rgb=crop, category_hint=None), 2)
                 else:
@@ -457,7 +456,7 @@ class GeminiVisionAnalyzer:
                 "metallic_confidence": "low",
                 "roughness_confidence": "low",
                 "normal_intensity": 0.25,
-                "bounding_box": [
+                "box_2d": [
                     round(ty1 / float(h) * 1000.0, 1),
                     round(bx / float(w) * 1000.0, 1),
                     round(ty2 / float(h) * 1000.0, 1),
@@ -471,6 +470,7 @@ class GeminiVisionAnalyzer:
             "object_type": "manufactured_object",
             "decomposition_mode": "classical_cv_fallback",
             "decomposition_confidence": "low",
+            "is_fallback": True,
             "components": components,
             "typography_and_labels": [],
             "lighting_and_environment": {

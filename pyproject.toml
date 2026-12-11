@@ -26,6 +26,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Local background-removal model for Stage 1 matting (weights download on first use)
+matting = [
+    "rembg>=2.0.50",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
@@ -52,4 +56,5 @@ testpaths = ["tests/harness"]
 markers = [
     "blender: needs a running Blender with the MCP add-on (skipped automatically when unreachable)",
     "known_defect: documents a reviewed bug scheduled for a later refactor stage (strict xfail)",
+    "benchmark: measures the benchmark project (projects/nexus_camera); select with -m benchmark",
 ]

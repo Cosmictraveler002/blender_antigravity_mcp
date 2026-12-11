@@ -177,10 +177,10 @@ py -m harness run pyana_reka_can --dry-run
 
 | Stage | Name | Key Algorithms & Operations | Output Artifacts |
 | :--- | :--- | :--- | :--- |
-| **Stage 1** | **Analyze** | • Radial profile mesh (100 elevation slices)<br>• CIE L\*a\*b\* K-Means palette clustering<br>• Gabor filter anisotropy & frequency analysis<br>• Spatial coordinate mapping from 6 orthographic views<br>• Multi-POV photogrammetry & cross-view coherence (`BaseObjective`) | `multi_pov_dimensional_specification.json`<br>`multi_pov_dimensional_report.md`<br>`geometry_design_doc.json`<br>`color_texture_design_doc.json`<br>`placement_report.json` / `.md`<br>`master_3d_design_specification.json` (compiled blueprint) |
+| **Stage 1** | **Analyze** | • Soft-alpha matting of every reference view (model, existing alpha, or classical backdrop fit)<br>• Grid-sheet splitting into named views<br>• Component masks refined from vision-analysis boxes<br>• Shared silhouette profile (100 levels, sub-pixel edges)<br>• CIE L\*a\*b\* K-Means palette clustering<br>• Gabor filter anisotropy & frequency analysis<br>• Spatial coordinate mapping from 6 orthographic views<br>• Multi-POV photogrammetry & cross-view coherence (`BaseObjective`) | `reference_rgba.png`, `views/*`, `segmentation.json`<br>`masks/*.png`, `component_masks.json`<br>`multi_pov_dimensional_specification.json`<br>`multi_pov_dimensional_report.md`<br>`geometry_design_doc.json` (schema 5)<br>`color_texture_design_doc.json`<br>`placement_report.json` / `.md`<br>`master_3d_design_specification.json` (compiled blueprint) |
 | **Stage 2** | **Generate** | • Procedural mesh synthesis in Blender driven by `master_3d_design_specification.json` (compiled directly from `multi_pov_dimensional_specification.json`)<br>• Principled BSDF shader setup<br>• Procedural PBR texture baking<br>• Studio lighting & camera framing | Active 3D Blender scene<br>`initial_render.png` |
 | **Stage Capture** | **Capture** | • 14-camera spherical orbit (6 ortho + 8 perspective)<br>• Transparent film background capture with headlight fill<br>• Lateral & anterior-posterior silhouette symmetry IoU<br>• 4×4 visual contact sheet montage generation | `renders/viewports/*.png`<br>`viewport_manifest.json`<br>`viewport_analysis_report.json`<br>`viewport_contact_sheet.png` |
-| **Stage 3** | **Compare** | • Dual-analysis `GeometryAnalyzer` (identical model)<br>• 100-level radial mesh MAE & Procrustes metric<br>• Component CIEDE2000 color delta ($\Delta E_{00}$)<br>• Structural recommendation tagging (`is_structural`, `requires_rebuild`)<br>• 1:1 normalized baseline side-by-side diagnostic | `comparison_report.json`<br>`render_geometry_annotated.png`<br>`comparison_side_by_side.png` |
+| **Stage 3** | **Compare** | • Dual-analysis `GeometryAnalyzer` (identical model)<br>• 100-level radial mesh MAE & Procrustes metric<br>• Component CIEDE2000 color delta ($\Delta E_{00}$)<br>• Structural recommendation tagging (`is_structural`, `requires_rebuild`)<br>• 7-step structural profile of the generated mesh (needs Blender)<br>• 1:1 normalized baseline side-by-side diagnostic | `comparison_report.json`<br>`structural_geometry_report.json` / `.md`<br>`render_geometry_annotated.png`<br>`comparison_side_by_side.png` |
 | **Stage 4** | **Refine** | • Closed-loop proportional feedback controller<br>• Auto-Rebuild escalation on structural recommendations<br>• Multi-gate component convergence validation<br>• Diffuse substrate tinting (`LabelTint` multiplier) | Updated Blender scene<br>`refinement_log.json` |
 | **Stage 5** | **Report** | • Multi-metric aggregation<br>• Pass/Fail verdicts against configurable tolerances<br>• Actionable recommendations for human review | `final_report.json`<br>`final_report.md` |
 
@@ -205,6 +205,13 @@ Creating a new reconstruction project is as simple as creating a directory under
    version: "1.0.0"
    object_type: "custom"
    reference_image: "reference/reference.jpg"
+   # Optional: several views in one grid image, split by Stage 1
+   # reference_sheet:
+   #   path: "reference/grid_sheet.png"
+   #   views: [hero, front, left, rear, top, bottom]   # row-major cell names
+   #   layout: [3, 2]                                  # only if the sheet has no grid lines
+   # segmentation:
+   #   backend: auto                                   # auto | alpha | rembg | classical
    blender_scripts:
      generate: "scripts/generate_model.py"
    convergence:
@@ -228,6 +235,32 @@ Creating a new reconstruction project is as simple as creating a directory under
    ```bash
    python -m harness run <your_project>
    ```
+
+---
+
+## ✂️ Segmentation and vision settings (Stage 1)
+
+Stage 1 cuts the object out of every reference view before measuring anything.
+
+| Backend | When it runs | Notes |
+| :--- | :--- | :--- |
+| `alpha` | The image already has a real alpha channel | Used as is |
+| `rembg` | `pip install -e ".[matting]"` (installs `rembg`) | Local background-removal model; default `isnet-general-use` (~180 MB, downloaded once). Enclosed holes that don't look like the backdrop (dark glass) are filled back in |
+| `classical` | Always available | Fits the studio backdrop (gradients, vignette), treats neutral shadows below the object as background, GrabCut refinement, thin-part recovery (strap lugs), soft edge |
+
+Every result records its backend and a confidence in `segmentation.json`; check the `*_mask.png` files for anything listed under `low_confidence`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `HARNESS_MATTING_BACKEND` | `auto` | Force one backend |
+| `HARNESS_MATTING_MODEL` | `isnet-general-use` | rembg model name (keep within the ~1.5–2 GB weight budget) |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | – | Enables the Gemini vision analysis (key sent in a header) |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_TIMEOUT` | `60` | Seconds per Gemini request |
+
+Without a Gemini key, Stage 1 writes `multimodal_vision_prompt.md` for a manual or agent answer, and uses a classical fallback that is saved as `gemini_vision_analysis.fallback.json`, never as the real analysis.
+
+Benchmark: `python -m harness benchmark nexus_camera` writes `outputs/reports/benchmark.json` (per-view matting results, component mask coverage). `pytest -m benchmark` runs the same checks.
 
 ---
 

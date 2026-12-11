@@ -9,9 +9,17 @@ import os
 import sys
 import yaml
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 from harness.config import DEFAULT_CONFIG, HarnessConfig, ConvergenceConfig, RenderConfig, ViewportCaptureConfig
+
+
+@dataclass
+class ReferenceSheet:
+    """A grid sheet holding several reference views (project.yaml ``reference_sheet``)."""
+    path: str                                   # absolute path to the sheet image
+    views: List[str]                            # cell names, row-major; "" skips a cell
+    layout: Optional[Tuple[int, int]] = None    # (rows, cols) when the sheet has no grid lines
 
 
 @dataclass
@@ -30,6 +38,10 @@ class ProjectDefinition:
     objective_script: Optional[str] = None
 
     execution_mode: str = "socket_client"
+
+    # Optional multi-view grid sheet and segmentation settings
+    reference_sheet: Optional[ReferenceSheet] = None
+    segmentation: Dict[str, Any] = field(default_factory=dict)
 
     # Override-able config
     convergence: Optional[ConvergenceConfig] = None
@@ -192,6 +204,24 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
             timeout=float(vp_cfg.get("timeout", DEFAULT_CONFIG.viewport.timeout)),
         )
 
+    # Optional reference grid sheet
+    reference_sheet = None
+    if cfg.get("reference_sheet"):
+        rs = cfg["reference_sheet"]
+        if not isinstance(rs, dict) or "path" not in rs or not rs.get("views"):
+            raise ValueError("project.yaml reference_sheet needs 'path' and a 'views' list")
+        sheet_path = _resolve_path(project_dir, rs["path"])
+        if not os.path.isfile(sheet_path):
+            raise FileNotFoundError(f"Reference sheet not found: {sheet_path}")
+        layout = rs.get("layout")
+        if layout is not None and (len(layout) != 2 or min(layout) < 1):
+            raise ValueError("project.yaml reference_sheet.layout must be [rows, cols]")
+        reference_sheet = ReferenceSheet(
+            path=sheet_path,
+            views=[str(v) if v else "" for v in rs["views"]],
+            layout=tuple(int(v) for v in layout) if layout else None,
+        )
+
     project = ProjectDefinition(
         name=cfg["name"],
         version=cfg.get("version", "1.0.0"),
@@ -203,6 +233,8 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
         refine_script=refine_script,
         objective_script=objective_script,
         execution_mode=cfg.get("execution_mode", "socket_client"),
+        reference_sheet=reference_sheet,
+        segmentation=dict(cfg.get("segmentation") or {}),
         convergence=convergence,
         render=render,
         viewport=viewport,

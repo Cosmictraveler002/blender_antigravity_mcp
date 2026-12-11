@@ -47,7 +47,7 @@ class RefinerGenerator:
         # 1. Load analyzed schemas
         geom_path = os.path.join(specs_dir, "geometry_design_doc.json")
         color_path = os.path.join(specs_dir, "color_texture_design_doc.json")
-        structural_path = os.path.join(specs_dir, "structural_geometry_report.json")
+        structural_path = os.path.join(project.reports_dir, "structural_geometry_report.json")
         gemini_path = os.path.join(specs_dir, "gemini_vision_analysis.json")
 
         geom_doc = {}

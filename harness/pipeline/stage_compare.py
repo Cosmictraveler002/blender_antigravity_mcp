@@ -25,6 +25,7 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
 
     Writes to project.reports_dir:
         - comparison_report.json
+        - structural_geometry_report.json / .md (generated mesh, needs Blender)
         - render_geometry_annotated.png
         - comparison_side_by_side.png
 
@@ -117,7 +118,12 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
                 "current": None
             })
 
+    # Structural profile of the generated mesh (moved here from Analyze: it
+    # measures the model, so it only makes sense once a model exists).
+    structural = _run_structural_profile(project)
+
     report = {
+        "structural_geometry": structural,
         "rendered_geometry": rend_data,
         "comparison": comp_results,
         "annotated_render_path": annotated_path,
@@ -139,6 +145,22 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
     print(f"[Compare] Recommendations: {len(recommendations)} items")
 
     return report
+
+
+def _run_structural_profile(project: ProjectDefinition) -> Dict[str, Any]:
+    from harness.analyzers.structural_geometry_analyzer import StructuralGeometryAnalyzer
+    out_json = os.path.join(project.reports_dir, "structural_geometry_report.json")
+    out_md = os.path.join(project.reports_dir, "structural_geometry_report.md")
+    try:
+        report = StructuralGeometryAnalyzer(num_slices=100).analyze_scene_object(
+            category_hint=project.object_type, output_json_path=out_json, output_md_path=out_md)
+        tier1 = report.get("tier1", {})
+        print(f"[Compare] Structural profile: {tier1.get('dominant_category')} "
+              f"({tier1.get('primitive_segment_count')} segments) -> {out_json}")
+        return {"status": "ok", "report_path": out_json, "tier1": tier1}
+    except Exception as e:
+        print(f"[Compare] Structural mesh profile skipped: {e}")
+        return {"status": "skipped", "reason": str(e)}
 
 
 def _find_latest_render(renders_dir: str) -> Optional[str]:

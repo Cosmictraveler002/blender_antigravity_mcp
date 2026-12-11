@@ -107,17 +107,29 @@ class BaseObjective:
           - hero_perspective.png, hero.png, perspective.png
         """
         viewports = {}
+        # Views split from the project's grid sheet by Stage 1 take priority:
+        # they are cut inside the grid lines and named in project.yaml.
+        views_dir = os.path.join(self.specs_dir, "views")
+        if os.path.isdir(views_dir):
+            for f in sorted(os.listdir(views_dir)):
+                stem, ext = os.path.splitext(f)
+                if ext.lower() == ".png" and not stem.endswith(("_rgba", "_mask")):
+                    viewports[stem] = os.path.join(views_dir, f)
+            if viewports:
+                self.viewports = viewports
+                return viewports
+
         if not os.path.isdir(self.ref_dir):
             return viewports
 
         files = sorted(os.listdir(self.ref_dir))
         patterns = {
-            "front": [r"front", r"elevation", r"grid_02"],
-            "left": [r"left", r"profile", r"grid_03", r"side"],
-            "top": [r"top", r"plan", r"grid_05"],
-            "rear": [r"rear", r"back", r"grid_04"],
-            "bottom": [r"bottom", r"base", r"grid_06"],
-            "hero": [r"hero", r"perspective", r"grid_01", r"34", r"three_quarter"]
+            "front": [r"front", r"elevation", r"grid_?0?2\b"],
+            "left": [r"left", r"profile", r"grid_?0?3\b", r"side"],
+            "top": [r"top", r"plan", r"grid_?0?5\b"],
+            "rear": [r"rear", r"back", r"grid_?0?4\b"],
+            "bottom": [r"bottom", r"base", r"grid_?0?6\b"],
+            "hero": [r"hero", r"perspective", r"grid_?0?1\b", r"three_quarter", r"(?<![0-9])3_?4(?![0-9])"]
         }
 
         # Check for matching files
@@ -145,8 +157,8 @@ class BaseObjective:
 
     def load_and_segment_images(self) -> Dict[str, Dict[str, Any]]:
         """
-        Load images and extract precise clean foreground bounding boxes.
-        Handles margin border artifacts and 'GRID XX' labels.
+        Load images and take each object's box from its matte (the Stage 1
+        mask when present), so sheet labels and floor shadows don't count.
         """
         self.clean_bounds = {}
         self.loaded_images = {}
@@ -161,42 +173,40 @@ class BaseObjective:
                 continue
 
             self.loaded_images[k] = img
-            h, w, _ = img.shape
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-            # Estimate background from margin samples
-            bg = float(np.median(gray[5:25, 5:25]))
-            diff = np.abs(gray.astype(float) - bg)
-
-            # Clean borders (1-4px border lines) and potential grid label box in top-left
-            diff[0:min(35, h), 0:min(80, w)] = 0
-            diff[0:4, :] = 0
-            diff[max(0, h - 4):, :] = 0
-            diff[:, 0:4] = 0
-            diff[:, max(0, w - 4):] = 0
-
-            # Dynamic threshold
-            fg = (diff > 12).astype(np.uint8)
-            nz = np.where(fg > 0)
-            if len(nz[0]) > 0:
-                y_min, y_max = int(np.min(nz[0])), int(np.max(nz[0]))
-                x_min, x_max = int(np.min(nz[1])), int(np.max(nz[1]))
-                bw = max(1, x_max - x_min + 1)
-                bh = max(1, y_max - y_min + 1)
-            else:
-                x_min, y_min, bw, bh = 0, 0, w, h
-
+            h, w = img.shape[:2]
+            x_min, y_min, bw, bh, seg_backend, seg_conf = self._segment_view(p, img)
             self.clean_bounds[k] = {
                 "view_id": k,
-                "filename": fname,
+                "filename": os.path.relpath(p, self.project_dir).replace("\\", "/"),
                 "projection_plane": self.PLANE_MAPPINGS.get(k, "Orthographic"),
                 "image_dims": [w, h],
                 "bbox_pixels": [x_min, y_min, bw, bh],
                 "aspect_ratio_h_w": round(bh / max(1, bw), 4),
-                "aspect_ratio_w_h": round(bw / max(1, bh), 4)
+                "aspect_ratio_w_h": round(bw / max(1, bh), 4),
+                "segmentation_backend": seg_backend,
+                "segmentation_confidence": seg_conf
             }
 
         return self.clean_bounds
+
+    def _segment_view(self, path: str, img: np.ndarray):
+        """Object box of one view: Stage 1 mask if present, else the matting step."""
+        stem = os.path.splitext(os.path.basename(path))[0]
+        mask = None
+        backend, conf = "stage1_mask", None
+        mask_path = os.path.join(os.path.dirname(path), f"{stem}_mask.png")
+        if os.path.isfile(mask_path):
+            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if mask is None or mask.shape != img.shape[:2]:
+            from harness.segmentation.matting import matte
+            res = matte(img)
+            mask, backend, conf = res.mask(), res.backend, res.confidence
+        ys, xs = np.nonzero(mask > 127)
+        if ys.size == 0:
+            h, w = img.shape[:2]
+            return 0, 0, w, h, backend, 0.0
+        return (int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1),
+                int(ys.max() - ys.min() + 1), backend, conf)
 
     # -------------------------------------------------------------------------
     # 2. Metric Calibration

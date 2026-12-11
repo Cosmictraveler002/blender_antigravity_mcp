@@ -120,6 +120,9 @@ def isolated_session_token(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("BLENDER_MCP_TOKEN", TEST_TOKEN)
     monkeypatch.delenv("BLENDER_MCP_DISABLE_AUTH", raising=False)
+    # Deterministic segmentation whatever is installed (rembg would download
+    # weights); the model backend has its own opt-in test.
+    monkeypatch.setenv("HARNESS_MATTING_BACKEND", "classical")
     return TEST_TOKEN
 
 

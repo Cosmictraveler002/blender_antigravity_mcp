@@ -2,8 +2,9 @@
 Stage 1: Multi-Modal Image Analysis & PBR Material Retrieval
 =============================================================
 Orchestrates the unified multi-modal vision and material pipeline:
-  1. GeminiVisionAnalyzer → Semantic descriptors, PBR keywords, typography & lighting
-  2. GeometryAnalyzer → Dimensions, 100-level radial mesh, silhouette polynomials
+  0. Reference preparation → grid sheet split, soft-alpha matting of every view
+  1. GeminiVisionAnalyzer → Semantic descriptors with per-component boxes
+  2. GeometryAnalyzer → Dimensions, shared silhouette profile, component masks
   3. ColorTextureAnalyzer → CIE Lab K-Means palette, Gabor texture isotropy, BSDF
   4. PlacementReportGenerator → 6-view spatial element placement report
   5. PBRMaterialEngine → Queries PolyHaven/ambientCG, downloads maps & procedural fallback
@@ -28,7 +29,10 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
         - Optional: projects/<project>/outputs/specs/gemini_vision_analysis.json
 
     Writes to project.specs_dir:
-        - gemini_vision_analysis.json
+        - reference_rgba.png, reference_mask.png, segmentation.json, views/
+        - gemini_vision_analysis.json (real analysis) or
+          gemini_vision_analysis.fallback.json (classical fallback)
+        - masks/<component>.png, component_masks.json, component_masks_overlay.png
         - geometry_design_doc.json
         - geometry_analysis_annotated.png
         - color_texture_design_doc.json
@@ -38,6 +42,8 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
         - master_3d_design_specification.json
     Writes to project.reports_dir:
         - placement_report.md
+    (The structural mesh profile runs in the Compare stage, against the
+    generated model.)
     Writes to project.textures_dir:
         - Downloaded or synthesized PBR texture maps per component
 
@@ -72,12 +78,38 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     print(f" Reference Image: {image_path}")
     print("=" * 76)
 
+    # 0. Reference preparation: grid sheet split + matting
+    print("\n>>> STAGE 1.0: REFERENCE MATTING & VIEW SPLITTING")
+    from harness.segmentation.reference_views import prepare_reference_views
+    seg_doc = prepare_reference_views(project)
+    prim = seg_doc["primary"]
+    print(f"[Segmentation] Primary reference: backend={prim['backend']} confidence={prim['confidence']}")
+    for note in prim.get("notes", []):
+        print(f"  - {note}")
+    for vname, v in seg_doc.get("views", {}).items():
+        print(f"  - view '{vname}': backend={v['backend']} confidence={v['confidence']} bbox={v.get('bbox_xywh')}")
+    if seg_doc.get("low_confidence"):
+        print(f"[Segmentation] WARNING: low matting confidence for {', '.join(seg_doc['low_confidence'])}; "
+              "check the *_mask.png files")
+    reference_alpha_path = os.path.join(output_dir, "reference_rgba.png")
+
     # 1. Gemini Vision Semantic Analysis
     print("\n>>> STAGE 1.1: GEMINI VISION SEMANTIC & TYPOGRAPHY PROFILING")
+    from harness.analyzers.gemini_analyzer import is_fallback
+    gemini_fallback_json = os.path.join(output_dir, "gemini_vision_analysis.fallback.json")
     gemini_engine = GeminiVisionAnalyzer()
     gemini_doc = gemini_engine.analyze(image_path=image_path, existing_spec_path=gemini_json)
-    with open(gemini_json, "w", encoding="utf-8") as f:
+    gemini_doc.setdefault("analysis_meta", {}).setdefault("source_image", os.path.basename(image_path))
+    if is_fallback(gemini_doc):
+        # Never overwrite (or pose as) the real analysis.
+        vision_json = gemini_fallback_json
+    else:
+        vision_json = gemini_json
+        if os.path.exists(gemini_fallback_json):
+            os.remove(gemini_fallback_json)
+    with open(vision_json, "w", encoding="utf-8") as f:
         json.dump(gemini_doc, f, indent=2)
+    print(f"[GeminiVision] Analysis written -> {vision_json}")
     print(f"[GeminiVision] Components Identified: {len(gemini_doc.get('components', []))}")
     for c in gemini_doc.get("components", []):
         print(f"  - {c.get('display_name', c['component_id'])}: {c.get('category')} ({c.get('color_hex', 'N/A')})")
@@ -115,8 +147,13 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
 
     # 2. Geometry Analysis
     print("\n>>> STAGE 1.2: GEOMETRIC PROPORTIONS, RADIAL PROFILE MESH & SILHOUETTE")
-    geom_engine = GeometryAnalyzer(image_path)
-    geom_doc = geom_engine.analyze(output_json_path=geom_json, output_vis_path=geom_vis, gemini_spec_path=gemini_json)
+    geom_engine = GeometryAnalyzer(image_path, alpha=reference_alpha_path)
+    geom_doc = geom_engine.analyze(output_json_path=geom_json, output_vis_path=geom_vis,
+                                   gemini_spec_path=vision_json, masks_output_dir=output_dir)
+    cm = geom_doc.get("component_masks", {})
+    print(f"[Components] {sum(1 for c in geom_doc['components'].values() if c.get('localized'))}/"
+          f"{len(geom_doc['components'])} localized; raw overlap {cm.get('raw_overlap_fraction_of_object')}, "
+          f"unassigned {cm.get('unassigned_fraction')} of the object -> component_masks_overlay.png")
 
     # 3. Color & Texture Analysis
     print("\n>>> STAGE 1.3: SCIENTIFIC COLOR PALETTE, CIEDE2000 & SURFACE TEXTURE PROFILING")
@@ -166,26 +203,6 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
         json.dump(materials_resolved, f, indent=2)
     print(f"[PBREngine] Material manifest saved -> {material_manifest_json}")
 
-    # 6. 7-Step Structural Geometry Profiling (Reference/Scene Mesh via bpy/bmesh)
-    print("\n>>> STAGE 1.6: 7-STEP STRUCTURAL GEOMETRY PROFILING (BMESH)")
-    structural_json = os.path.join(output_dir, "structural_geometry_report.json")
-    structural_md = os.path.join(project.reports_dir, "structural_geometry_report.md")
-    struct_report = {}
-    try:
-        from harness.analyzers.structural_geometry_analyzer import StructuralGeometryAnalyzer
-        struct_analyzer = StructuralGeometryAnalyzer(num_slices=100)
-        cat_hint = gemini_doc.get("overall_form", {}).get("object_type", project.object_type)
-        struct_report = struct_analyzer.analyze_scene_object(
-            category_hint=cat_hint,
-            output_json_path=structural_json,
-            output_md_path=structural_md
-        )
-        print(f"[StructuralGeometry] Profiling complete -> {structural_json}")
-        print(f"  - Category: {struct_report.get('tier1', {}).get('dominant_category')} (Rotational Symm: {struct_report.get('tier1', {}).get('symmetry', {}).get('rotational_z', {}).get('confidence')})")
-        print(f"  - Primitive Segments: {struct_report.get('tier1', {}).get('primitive_segment_count')} detected")
-    except Exception as e:
-        print(f"[StructuralGeometry] Scene mesh profiling deferred ({e})")
-
     # 7. Master Specification Merge
     master_spec = {
         "analysis_meta": {
@@ -198,17 +215,16 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
                 "GeometryAnalyzer",
                 "ColorTextureAnalyzer",
                 "PlacementReportGenerator",
-                "PBRMaterialEngine",
-                "StructuralGeometryAnalyzer"
+                "PBRMaterialEngine"
             ]
         },
+        "segmentation": seg_doc,
         "gemini_vision": gemini_doc,
         "multi_pov_photogrammetry": multi_pov_spec,
         "geometry": geom_doc,
         "materials_and_colors": color_doc,
         "placement_and_viewpoints": placement_doc,
         "pbr_materials": materials_resolved,
-        "structural_geometry": struct_report
     }
 
     with open(master_json, "w", encoding="utf-8") as f:
@@ -223,7 +239,8 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
 
     print("\n" + "=" * 76)
     print(" ANALYSIS COMPLETE — DESIGN SPECIFICATION & PBR TEXTURES GENERATED")
-    print(f" 1. Gemini Vision Analysis    : {gemini_json}")
+    print(f" 0. Segmentation             : {os.path.join(output_dir, 'segmentation.json')}")
+    print(f" 1. Gemini Vision Analysis    : {vision_json}")
     print(f" 2. Multi-POV Objective Spec  : {os.path.join(output_dir, 'multi_pov_dimensional_specification.json')}")
     print(f" 3. Geometry Design Doc       : {geom_json}")
     print(f" 3. Geometry Annotation Image : {geom_vis}")
@@ -231,8 +248,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     print(f" 5. Color Swatches Image      : {color_vis}")
     print(f" 6. Placement Report (JSON)   : {placement_json}")
     print(f" 7. Placement Report (Markdown): {placement_md}")
-    print(f" 8. Structural Report (JSON)  : {structural_json}")
-    print(f" 9. Structural Report (MD)    : {structural_md}")
+    print(f" 8. Component Masks           : {os.path.join(output_dir, 'component_masks.json')}")
     print(f"10. Material Manifest (JSON)  : {material_manifest_json}")
     print(f"11. Master Specification      : {master_json}")
     print(f"12. Textures Directory        : {project.textures_dir}")

@@ -2,6 +2,14 @@ name: Nexus Mirrorless Camera
 version: 1.0.0
 object_type: camera
 reference_image: reference/front_view.png
+# Six AI-generated views in one sheet (3 rows x 2 columns, "GRID 0x" labels).
+# Stage 1 splits it inside the grid lines into outputs/specs/views/<name>.png
+# and mattes each view. Cell order is row-major.
+# Note: "rear" is a rear three-quarter view and "bottom" a low three-quarter
+# view, not orthographic ones.
+reference_sheet:
+  path: reference/grid_sheet.png
+  views: [hero, front, left, rear, top, bottom]
 blender_scripts:
   generate: scripts/generate_camera.py
   refine: scripts/refine_camera.py

@@ -1,6 +1,6 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
-**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 next
+**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 next
 **Branch:** `claude/repo-review-pipelines-4c1xoh` (based on `features`, which is now the main line; `main` is behind it)
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
@@ -70,6 +70,23 @@
 
 **Artifacts:** `reference_rgba.png`, `masks/*.png`, `component_masks.json`, `geometry_design_doc.json` (schema v5).
 **Acceptance:** On synthetic images (drawn shapes on plain and textured backgrounds): mask IoU ≥ 0.97 against ground truth; radial profile MAE ≤ 1 px; component masks don't overlap more than 2%. On the existing bottle reference, run a visual check of the mask overlay.
+
+### Stage 1 status (implemented)
+
+- 1.1 Matting: `alpha` → `rembg` (`isnet-general-use`, ~180 MB, optional extra `.[matting]`) → `classical` (quadratic Lab backdrop fit, shadow handling below the object, GrabCut, thin-part add-back, guided-filter edge, detached-blob removal so the "GRID 0x" labels go). Backend and confidence recorded in `segmentation.json`.
+- Grid sheet: `reference_sheet` in `project.yaml`; separator-line detection (or an explicit `layout`) splits it into `specs/views/<view>.png`.
+- 1.2 Component masks from `box_2d` (Gemini format, 0..1000), refined with colour-seeded GrabCut (box core vs object ring, nested boxes excluded), exclusive ownership (smallest box wins), `masks/_unassigned.png`, overlay image.
+- 1.3 `harness/utils/gemini_client.py`: header key, `responseSchema`, retries, validation; fallback written only to `gemini_vision_analysis.fallback.json` and never reused as real. The fidelity comparator's fallback no longer invents a score.
+- 1.4 `harness/geometry/profile.py` (sub-pixel silhouette, 100 levels) shared by the geometry analyzer; bottle-specific heuristics removed.
+- 1.5 Structural profile now runs in Compare on evaluated meshes, skipping backdrop objects.
+- Also: objective generator no longer overwrites hand-edited scripts (marker line) or hardcodes Nexus numbers; `BaseObjective` uses the Stage 1 views and masks; `python -m harness benchmark <project>` and `pytest -m benchmark`.
+
+Measured: synthetic matting IoU 0.9997–1.0 on plain, gradient and textured backdrops (label and shadow excluded, thin lugs kept); component IoU 0.98–1.0. Nexus: all views matted with confidence 0.96–0.997, labels removed (visual check of overlays); rembg agrees with classical at IoU 0.96.
+
+**Still open for Stage 1:**
+- Nexus component masks are poor with the hand-entered boxes (raw box overlap 0.66, ~10% unassigned). Needs a real Gemini run (`GEMINI_API_KEY`) and, if boxes stay loose, a SAM-class box-prompted backend inside the 1.5–2 GB weight budget (e.g. SAM 2 small / EfficientSAM).
+- Hand-checked masks in `projects/nexus_camera/reference/masks/<view>.png` so the benchmark reports IoU instead of null.
+- The colour analyzer still samples rectangles; it moves to masks in Stage 2.
 
 ---
 

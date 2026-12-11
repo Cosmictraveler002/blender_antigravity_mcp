@@ -22,7 +22,7 @@ This repository is an **automated 2D image to 3D Blender reconstruction & closed
 - **LOW-CONFIDENCE JOINT RULE**: When `snapping_confidence == 0.0` for a component (unverified semantic prior), Stage 3 verification automatically widens geometric tolerances by $2.5\times$ ($0.05 \to 0.125$ error, $0.08 \to 0.20$ structural). Do not trigger structural rebuilds on unverified boundaries unless the widened threshold is exceeded.
 - **SHADER GRAPH BUMP RULE**: When `normal_mode == "photometric_scharr_fallback"` in the SVBRDF manifest, `material_node_builder` automatically injects procedural Voronoi micro-bump (Scale: 250, Strength: 0.08) to guarantee physical micro-relief in rendered surfaces.
 - **STAGE SEQUENCE GUARDRAIL**: Pipeline stages MUST be executed in strictly linear order: `Stage 1 (Analyze)` $\to$ `Stage 2 (Generate)` $\to$ `Stage Capture (Multi-Viewport)` $\to$ `Stage 3 (Compare)` $\to$ `Stage 4 (Refine)` $\to$ `Stage 5 (Report)`. Never skip or reorder stages.
-- **STAGE 1 ARTIFACT INVARIANT**: Stage 2 generation is strictly blocked until all Stage 1 specification artifacts exist in `outputs/specs/` (`multi_pov_dimensional_specification.json`, `multi_pov_dimensional_report.md`, `geometry_design_doc.json`, `geometry_analysis_annotated.png`, `color_texture_design_doc.json`, `color_texture_swatches.png`, `placement_report.json`, `placement_report.md`, `structural_geometry_report.json`, `material_manifest.json`, `master_3d_design_specification.json`). Crucially, `master_3d_design_specification.json` is synthesized directly from `multi_pov_dimensional_specification.json` (alongside vision, geometry, color/texture, and structural analysis) and serves as the single source of truth used for generating the 3D model in Stage 2.
+- **STAGE 1 ARTIFACT INVARIANT**: Stage 2 generation is strictly blocked until all Stage 1 specification artifacts exist in `outputs/specs/` (`multi_pov_dimensional_specification.json`, `multi_pov_dimensional_report.md`, `geometry_design_doc.json`, `geometry_analysis_annotated.png`, `color_texture_design_doc.json`, `color_texture_swatches.png`, `placement_report.json`, `placement_report.md`, `segmentation.json`, `reference_rgba.png`, `material_manifest.json`, `master_3d_design_specification.json`). Crucially, `master_3d_design_specification.json` is synthesized directly from `multi_pov_dimensional_specification.json` (alongside segmentation, vision, geometry and color/texture analysis) and serves as the single source of truth used for generating the 3D model in Stage 2.
 - **STAGE 3 DUAL GEOMETRY INVARIANT**: In Stage 3, the rendered image MUST be analyzed with the exact same `GeometryAnalyzer` used on the reference image, outputting `render_geometry_doc.json` and `render_geometry_annotated.png`. Raw pixel-only comparisons without dual geometric decomposition are forbidden.
 - **STAGE 4 AUTO-REBUILD ESCALATION**: When `comparison_report.json` flags structural recommendations (`requires_rebuild == True`, aspect error $> 3.0\%$, height error $> 8.0\%$, or contour MAE $> 0.040$), the refiner MUST escalate to `trigger_rebuild()` to regenerate geometry procedurally (max 2 rebuilds) before attempting micro-vertex tweaks.
 - **STAGE 5 COMPLETION INVARIANT**: A project is only complete when all multi-gate convergence thresholds are met (Fidelity $\ge 92.0\%$, Aspect $\le 2.0\%$, Height $\le 0.8\%$, $\Delta E_{00} \le 6.5$, Contour MAE $\le 0.040$) or max iterations exhausted, and Stage 5 has emitted `final_report.md` (with 360° contact sheet) and `final_report.json`.
@@ -178,15 +178,20 @@ viewport_capture:
 ```bash
 python -m harness run <name> --stage analyze
 ```
-This inspects the image and scene mesh, producing:
-- `gemini_vision_analysis.json` (semantic breakdown, identified components, typography)
+This inspects the reference images, producing:
+- `reference_rgba.png`, `reference_mask.png`, `views/<view>.png` (+ `_rgba`, `_mask`), `segmentation.json` (matting backend and confidence per view)
+- `gemini_vision_analysis.json` (semantic breakdown, components with `box_2d`, typography) — or `gemini_vision_analysis.fallback.json` when no real analysis was possible
+- `masks/<component>.png`, `component_masks.json`, `component_masks_overlay.png` (exclusive per-component masks)
 - `multi_pov_dimensional_specification.json` & `multi_pov_dimensional_report.md` (multi-viewpoint photogrammetric calibration, mm/px scale, cross-view coherence, procedural generator constants)
 - `geometry_design_doc.json` (aspect ratios, radial mesh, component bounds)
-- `structural_geometry_report.json` / `.md` (7-step structural profiling: Z-slices, symmetry, primitives, material zones, category, schema match)
 - `color_texture_design_doc.json` (CIE L\*a\*b\* dominant clusters, Principled BSDF parameters, Gabor textures)
 - `placement_report.json` / `placement_report.md` (6-view spatial coordinates)
 - `material_manifest.json` (PolyHaven/ambientCG PBR downloaded texture maps)
-- `master_3d_design_specification.json` (**Unified Master Blueprint**: Created directly by merging `multi_pov_dimensional_specification.json` with the vision, geometry, color, placement, and structural outputs)
+- `master_3d_design_specification.json` (**Unified Master Blueprint**: Created directly by merging `multi_pov_dimensional_specification.json` with the segmentation, vision, geometry, color and placement outputs)
+
+The structural mesh profile (`structural_geometry_report.json` / `.md`) is made in the Compare stage, from the generated model.
+
+The objective script (`scripts/objective_<type>.py`) is generated only if it doesn't exist or still starts with the `# harness: generated` marker line; delete that line to keep your edits.
 
 ### Step 5: Post-Stage 1 Requirement (Project-Level Script Creation from Analyzed Specs)
 > [!IMPORTANT]
