@@ -40,3 +40,22 @@ def test_timeout_raises(fake_blender, monkeypatch):
     with pytest.raises(Exception):
         conn.send_command("x")
     assert conn.sock is None
+
+
+def test_import_does_not_touch_stdin(monkeypatch):
+    """Regression (Windows): importing the server set stdin to binary mode at
+    import time, which fails under pytest (stdin is a pseudo-file)."""
+    import importlib
+    import io
+    import sys
+
+    import mcp_server.server as server
+
+    class NoFileno(io.StringIO):
+        def fileno(self):
+            raise io.UnsupportedOperation("redirected stdin is pseudofile, has no fileno()")
+
+    monkeypatch.setattr(sys, "stdin", NoFileno())
+    monkeypatch.setattr(sys, "platform", "win32")
+    importlib.reload(server)
+    assert server.stdin_bin is None and server.stdout_bin is None

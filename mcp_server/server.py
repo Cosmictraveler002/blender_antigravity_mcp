@@ -25,15 +25,25 @@ def get_session_token() -> str:
                 pass
     return token or ""
 
-# CRITICAL: Set binary mode FIRST on Windows
-if sys.platform == 'win32':
-    import msvcrt
-    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+# Binary stdin/stdout, set up by setup_stdio() when the server starts.
+# Not at import time: importing this module (tests, tools) must not touch
+# the process's stdin, which may be a pseudo-file without a file handle.
+stdin_bin = None
+stdout_bin = None
 
-# Binary stdin/stdout
-stdin_bin = sys.stdin.buffer
-stdout_bin = sys.stdout.buffer
+
+def setup_stdio():
+    """Switch stdin/stdout to binary mode (Windows) and bind the byte streams."""
+    global stdin_bin, stdout_bin
+    if sys.platform == 'win32':
+        import msvcrt
+        for stream in (sys.stdin, sys.stdout):
+            try:
+                msvcrt.setmode(stream.fileno(), os.O_BINARY)
+            except (OSError, ValueError, AttributeError) as e:  # incl. io.UnsupportedOperation
+                sys.stderr.write(f"[BlenderMCP] could not set binary mode: {e}\n")
+    stdin_bin = sys.stdin.buffer
+    stdout_bin = sys.stdout.buffer
 
 def log(msg):
     sys.stderr.write(f"[BlenderMCP] {msg}\n")
@@ -602,6 +612,7 @@ def handle_tool_call(name: str, arguments: dict) -> str:
 # === Main Loop ===
 
 def main():
+    setup_stdio()
     log("=== Native Blender MCP Server (Full) ===")
     log(f"Tools available: {len(TOOLS)}")
     
