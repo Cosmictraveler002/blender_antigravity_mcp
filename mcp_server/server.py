@@ -9,8 +9,21 @@ import json
 import socket
 import base64
 import tempfile
+import struct
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, List
+
+def get_session_token() -> str:
+    token = os.environ.get("BLENDER_MCP_TOKEN")
+    if not token:
+        token_file = os.path.join(os.path.expanduser("~"), ".blender_mcp", "session.token")
+        if os.path.isfile(token_file):
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    token = f.read().strip()
+            except Exception:
+                pass
+    return token or ""
 
 # CRITICAL: Set binary mode FIRST on Windows
 if sys.platform == 'win32':
@@ -60,7 +73,11 @@ class BlenderConnection:
     host: str
     port: int
     sock: socket.socket = None
+    session_token: str = ""
     
+    def __post_init__(self):
+        self.session_token = get_session_token()
+        
     def connect(self) -> bool:
         if self.sock:
             return True
@@ -83,43 +100,90 @@ class BlenderConnection:
             self.sock = None
     
     def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+        """
+        Send one command. The add-on closes connections idle for ~30 s, so a
+        connection that fails before any reply arrives is re-opened once.
+        """
+        try:
+            data = self._exchange(command_type, params)
+        except _StaleConnection as e:
+            log(f"Connection to Blender was closed ({e}); reconnecting once")
+            self.disconnect()
+            data = self._exchange(command_type, params)
+        if data.get("status") == "error":
+            # Execution errors leave the connection usable.
+            raise Exception(data.get("message", "Unknown error"))
+        return data.get("result", {})
+
+    def _exchange(self, command_type: str, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if not self.sock and not self.connect():
             raise ConnectionError("Not connected to Blender")
-        
-        command = {"type": command_type, "params": params or {}}
-        self.sock.settimeout(float(os.getenv("BLENDER_TIMEOUT", "180")))
-        self.sock.sendall(json.dumps(command).encode('utf-8') + b'\n')
 
-        # Receive one response: newline-delimited (current add-on) or a bare
-        # JSON object (older add-ons).
-        buf = b''
-        while True:
+        # Token can be (re)written when the add-on starts after this server.
+        self.session_token = get_session_token() or self.session_token
+        command = {
+            "type": command_type,
+            "token": self.session_token,
+            "params": params or {}
+        }
+        self.sock.settimeout(float(os.getenv("BLENDER_TIMEOUT", "180")))
+
+        payload = json.dumps(command).encode('utf-8')
+        header = struct.pack(">I", len(payload))
+
+        try:
+            self.sock.sendall(header + payload)
+        except OSError as e:
+            raise _StaleConnection(f"send failed: {e}")
+
+        def recv_exact(n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = self.sock.recv(n - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf)
+
+        try:
             try:
-                chunk = self.sock.recv(65536)
-            except socket.timeout:
-                # A late reply would be read as the answer to the next command:
-                # drop the connection instead.
-                self.disconnect()
-                raise Exception("Timed out waiting for Blender (raise BLENDER_TIMEOUT for long operations)")
-            if not chunk:
-                break
-            buf += chunk
-            nl = buf.find(b'\n')
-            if nl != -1:
-                response = json.loads(buf[:nl].decode('utf-8'))
-            elif buf.rstrip().endswith(b'}'):
-                try:
-                    response = json.loads(buf.decode('utf-8'))
-                except json.JSONDecodeError:
-                    continue
-            else:
-                continue
-            if response.get("status") == "error":
-                raise Exception(response.get("message", "Unknown error"))
-            return response.get("result", {})
-        # Connection closed: drop it so the next call reconnects.
-        self.disconnect()
-        raise Exception("Incomplete response from Blender")
+                header_resp = recv_exact(4)
+            except ConnectionResetError as e:
+                raise _StaleConnection(str(e))
+            if not header_resp:
+                raise _StaleConnection("socket closed by Blender before replying")
+
+            if header_resp[0] in (ord('{'), ord(' '), ord('\t'), ord('\r'), ord('\n')):
+                # Legacy raw JSON fallback
+                buffer = bytearray(header_resp)
+                while True:
+                    try:
+                        return json.loads(buffer.decode('utf-8'))
+                    except json.JSONDecodeError:
+                        chunk = self.sock.recv(8192)
+                        if not chunk:
+                            raise Exception("Socket closed before complete JSON")
+                        buffer.extend(chunk)
+            # Length-prefixed
+            payload_len = struct.unpack(">I", header_resp)[0]
+            payload_resp = recv_exact(payload_len)
+            if payload_resp is None:
+                raise Exception("Socket closed while reading payload")
+            return json.loads(payload_resp.decode('utf-8'))
+        except _StaleConnection:
+            raise
+        except socket.timeout:
+            # A late reply would be read as the answer to the next command.
+            self.disconnect()
+            raise Exception("Timeout waiting for response from Blender (raise BLENDER_TIMEOUT for long operations)")
+        except Exception as e:
+            self.disconnect()
+            raise Exception(f"Failed to read response: {e}")
+
+
+class _StaleConnection(Exception):
+    """The connection died before Blender replied; safe to retry on a new one."""
+
 
 # Global connection
 _connection: Optional[BlenderConnection] = None
@@ -384,21 +448,14 @@ def handle_tool_call(name: str, arguments: dict) -> str:
             return f"Code executed: {result.get('result', '')}"
         
         elif name == "get_viewport_screenshot":
-            temp_dir = tempfile.gettempdir()
-            temp_path = os.path.join(temp_dir, f"blender_screenshot_{os.getpid()}.png")
             result = conn.send_command("get_viewport_screenshot", {
-                "max_size": arguments.get("max_size", 800),
-                "filepath": temp_path,
-                "format": "png"
+                "max_size": arguments.get("max_size", 800)
             })
             if "error" in result:
                 return f"Screenshot error: {result['error']}"
-            if os.path.exists(temp_path):
-                with open(temp_path, 'rb') as f:
-                    img_data = base64.b64encode(f.read()).decode('utf-8')
-                os.remove(temp_path)
-                return f"Screenshot captured (base64): data:image/png;base64,{img_data[:100]}..."
-            return "Screenshot saved to temp file"
+            if "image_base64" in result:
+                return f"Screenshot captured (base64): data:image/png;base64,{result['image_base64'][:100]}..."
+            return f"Screenshot saved to {result.get('filepath')}"
         
         # PolyHaven Tools
         elif name == "get_polyhaven_status":

@@ -18,6 +18,14 @@ This repository is an **automated 2D image to 3D Blender reconstruction & closed
 - **NEVER run long-running Blender operations without socket timeout handling**. The socket client timeout defaults to 60 s (`BLENDER_TIMEOUT`); pass `timeout=` for long jobs. `send_blender_code` never raises for transport problems: always check `is_error(response)` and `response["error_type"]` (`connection`, `timeout`, `protocol`, `execution`).
 - **NEVER compare rendered images using raw RGB Euclidean distance**. Always use perceptual CIE $L^*a^*b^*$ and **CIEDE2000 ($\Delta E_{00}$)** from `harness.utils.color_math`.
 - **NEVER alter color math implementations in individual files**. Use canonical functions from `harness.utils.color_math`.
+- **APU ENVIRONMENT RULE**: On systems without discrete NVIDIA GPUs (e.g. AMD Ryzen APUs, Intel Iris Xe), the pipeline operates on Tier 3 with OpenCL acceleration. Do not attempt to force PyTorch CUDA or allocate GPU-exclusive VRAM.
+- **LOW-CONFIDENCE JOINT RULE**: When `snapping_confidence == 0.0` for a component (unverified semantic prior), Stage 3 verification automatically widens geometric tolerances by $2.5\times$ ($0.05 \to 0.125$ error, $0.08 \to 0.20$ structural). Do not trigger structural rebuilds on unverified boundaries unless the widened threshold is exceeded.
+- **SHADER GRAPH BUMP RULE**: When `normal_mode == "photometric_scharr_fallback"` in the SVBRDF manifest, `material_node_builder` automatically injects procedural Voronoi micro-bump (Scale: 250, Strength: 0.08) to guarantee physical micro-relief in rendered surfaces.
+- **STAGE SEQUENCE GUARDRAIL**: Pipeline stages MUST be executed in strictly linear order: `Stage 1 (Analyze)` $\to$ `Stage 2 (Generate)` $\to$ `Stage Capture (Multi-Viewport)` $\to$ `Stage 3 (Compare)` $\to$ `Stage 4 (Refine)` $\to$ `Stage 5 (Report)`. Never skip or reorder stages.
+- **STAGE 1 ARTIFACT INVARIANT**: Stage 2 generation is strictly blocked until all Stage 1 specification artifacts exist in `outputs/specs/` (`multi_pov_dimensional_specification.json`, `multi_pov_dimensional_report.md`, `geometry_design_doc.json`, `geometry_analysis_annotated.png`, `color_texture_design_doc.json`, `color_texture_swatches.png`, `placement_report.json`, `placement_report.md`, `structural_geometry_report.json`, `material_manifest.json`, `master_3d_design_specification.json`). Crucially, `master_3d_design_specification.json` is synthesized directly from `multi_pov_dimensional_specification.json` (alongside vision, geometry, color/texture, and structural analysis) and serves as the single source of truth used for generating the 3D model in Stage 2.
+- **STAGE 3 DUAL GEOMETRY INVARIANT**: In Stage 3, the rendered image MUST be analyzed with the exact same `GeometryAnalyzer` used on the reference image, outputting `render_geometry_doc.json` and `render_geometry_annotated.png`. Raw pixel-only comparisons without dual geometric decomposition are forbidden.
+- **STAGE 4 AUTO-REBUILD ESCALATION**: When `comparison_report.json` flags structural recommendations (`requires_rebuild == True`, aspect error $> 3.0\%$, height error $> 8.0\%$, or contour MAE $> 0.040$), the refiner MUST escalate to `trigger_rebuild()` to regenerate geometry procedurally (max 2 rebuilds) before attempting micro-vertex tweaks.
+- **STAGE 5 COMPLETION INVARIANT**: A project is only complete when all multi-gate convergence thresholds are met (Fidelity $\ge 92.0\%$, Aspect $\le 2.0\%$, Height $\le 0.8\%$, $\Delta E_{00} \le 6.5$, Contour MAE $\le 0.040$) or max iterations exhausted, and Stage 5 has emitted `final_report.md` (with 360° contact sheet) and `final_report.json`.
 
 ---
 
@@ -41,14 +49,17 @@ Every 3D reconstruction follows this deterministic sequence:
 
 ```mermaid
 graph TD
-    Ref[Reference Image] --> S1[Stage 1: Analyze]
-    S1 --> Specs[Design Specs JSON]
-    Specs --> S2[Stage 2: Generate]
+    Ref[Reference Images Multi-POV] --> S1[Stage 1: Analyze]
+    S1 --> MultiPOVSpec[multi_pov_dimensional_specification.json]
+    S1 --> SubSpecs[Analyzers: Geometry, Color, Placement, Structural]
+    MultiPOVSpec --> MasterSpec[master_3d_design_specification.json]
+    SubSpecs --> MasterSpec
+    MasterSpec -->|Primary Blueprint for Model Generation| S2[Stage 2: Generate 3D Model]
     S2 --> Render[Initial Render PNG]
     Render --> S_Cap[Stage: Capture]
     S_Cap --> VP_Renders[14 Viewport PNGs & Contact Sheet]
     VP_Renders --> S3[Stage 3: Compare]
-    Specs --> S3
+    MasterSpec --> S3
     S3 --> CompReport[Comparison Report & Scores]
     CompReport --> S4[Stage 4: Refine]
     S4 -->|Iterate until convergence| S2
@@ -85,10 +96,12 @@ When Stage 2 (`generate`) or Stage 4 (`refine`) invokes a project script, the ha
 | `HARNESS_PROJECT_NAME` / `HARNESS_PROJECT_DIR` | Project display name / absolute project root |
 | `HARNESS_REFERENCE_IMAGE` | Absolute path to the reference image |
 | `HARNESS_SPEC_DIR` | Absolute path to `projects/<project>/outputs/specs/` |
-| `HARNESS_MASTER_SPEC_JSON` | Absolute path to `master_3d_design_specification.json` |
+| `HARNESS_MASTER_SPEC_JSON` | Absolute path to `master_3d_design_specification.json` (compiled blueprint for model generation) |
+| `HARNESS_MULTI_POV_JSON` | Absolute path to `multi_pov_dimensional_specification.json` (multi-viewpoint photogrammetry) |
 | `HARNESS_MATERIAL_MANIFEST` | Absolute path to `material_manifest.json` |
 | `HARNESS_REPORTS_DIR` | Absolute path to `projects/<project>/outputs/reports/` |
 | `HARNESS_COMPARISON_JSON` | Absolute path to `comparison_report.json` |
+| `HARNESS_GENERATE_SCRIPT`, `HARNESS_OBJECTIVE_SCRIPT` | Absolute paths of the project's generate / objective scripts ('' if not configured) |
 | `HARNESS_MAX_ITERATIONS`, `HARNESS_CONVERGENCE_THRESHOLD`, `HARNESS_CIEDE2000_THRESHOLD` | Convergence settings |
 | `BLENDER_HOST`, `BLENDER_PORT`, `BLENDER_TIMEOUT` | Blender endpoint (lets host-side scripts reach the same Blender) |
 | `HARNESS_GEOM_JSON` | Absolute path to `geometry_design_doc.json` |
@@ -96,19 +109,28 @@ When Stage 2 (`generate`) or Stage 4 (`refine`) invokes a project script, the ha
 | `HARNESS_RENDER_DIR` | Absolute path to `projects/<project>/outputs/renders/` |
 | `HARNESS_VIEWPORT_DIR` | Absolute path to `projects/<project>/outputs/renders/viewports/` |
 | `HARNESS_TEXTURE_DIR` | Absolute path to `projects/<project>/outputs/textures/` |
+| `HARNESS_GENERATE_SCRIPT` | Absolute path to project's procedural generate script (`scripts/generate_<name>.py`) |
 
 ### How Project Scripts Must Read Configuration
 ```python
 import os
 import json
 
-geom_path = os.environ.get("HARNESS_GEOM_JSON")
-if not geom_path or not os.path.exists(geom_path):
-    # Fallback to relative project structure
-    geom_path = os.path.join(os.path.dirname(__file__), "..", "outputs", "specs", "geometry_design_doc.json")
+# Primary: Ingest the unified master 3D design specification (created from multi_pov_dimensional_specification.json)
+master_spec_path = os.environ.get("HARNESS_MASTER_SPEC_JSON")
+if not master_spec_path or not os.path.exists(master_spec_path):
+    master_spec_path = os.path.join(os.path.dirname(__file__), "..", "outputs", "specs", "master_3d_design_specification.json")
 
-with open(geom_path, "r", encoding="utf-8") as f:
-    geom_spec = json.load(f)
+with open(master_spec_path, "r", encoding="utf-8") as f:
+    master_spec = json.load(f)
+
+# Extract calibrated multi-POV photogrammetry and procedural constants for 3D model generation
+multi_pov_data = master_spec.get("multi_pov_photogrammetry", {})
+gen_constants = multi_pov_data.get("procedural_generator_constants", {})
+
+# Auxiliary geometry & color access if needed
+geom_spec = master_spec.get("geometry", {})
+color_spec = master_spec.get("materials_and_colors", {})
 ```
 
 ---
@@ -158,12 +180,13 @@ python -m harness run <name> --stage analyze
 ```
 This inspects the image and scene mesh, producing:
 - `gemini_vision_analysis.json` (semantic breakdown, identified components, typography)
+- `multi_pov_dimensional_specification.json` & `multi_pov_dimensional_report.md` (multi-viewpoint photogrammetric calibration, mm/px scale, cross-view coherence, procedural generator constants)
 - `geometry_design_doc.json` (aspect ratios, radial mesh, component bounds)
 - `structural_geometry_report.json` / `.md` (7-step structural profiling: Z-slices, symmetry, primitives, material zones, category, schema match)
 - `color_texture_design_doc.json` (CIE L\*a\*b\* dominant clusters, Principled BSDF parameters, Gabor textures)
 - `placement_report.json` / `placement_report.md` (6-view spatial coordinates)
 - `material_manifest.json` (PolyHaven/ambientCG PBR downloaded texture maps)
-- `master_3d_design_specification.json` (merged blueprint)
+- `master_3d_design_specification.json` (**Unified Master Blueprint**: Created directly by merging `multi_pov_dimensional_specification.json` with the vision, geometry, color, placement, and structural outputs)
 
 ### Step 5: Post-Stage 1 Requirement (Project-Level Script Creation from Analyzed Specs)
 > [!IMPORTANT]
@@ -172,27 +195,32 @@ This inspects the image and scene mesh, producing:
 > - For **every project**, after Stage 1 analysis generates the specification reports in `outputs/specs/`, the project-specific scripts **MUST be created inside the project folder** (`projects/<name>/scripts/`) derived entirely from the analyzed report:
 
 #### Step 5a: Implement Procedural Generation Script (`projects/<name>/scripts/generate_<name>.py`)
-- Reads dimensions, coordinates, and primitives from `HARNESS_GEOM_JSON` and `HARNESS_COLOR_JSON`.
-- Reads resolved PBR texture maps from `material_manifest.json`.
+- **Primary Data Source**: Reads `master_3d_design_specification.json` (which incorporates `multi_pov_dimensional_specification.json`'s procedural constants, calibrated dimensions, and component bounding boxes) as the definitive specification for generating the 3D model.
+- Ingests dimensions, coordinates, and primitives dynamically from `master_spec["multi_pov_photogrammetry"]` and `master_spec["geometry"]` for parametric accuracy.
+- Reads resolved PBR texture maps from `material_manifest.json` (or `master_spec["pbr_materials"]`).
+- When using diffuse packaging textures, inserts a `LabelTint` (`ShaderNodeMix`, RGBA Multiply, Factor 1.0) node between the texture color and the Principled BSDF `Base Color` to allow closed-loop color tuning without texture override blockage.
 - Constructs the 3D geometry in Blender using `bpy` and `bmesh`.
 - Transmits commands via `harness.blender.client.send_blender_code`.
 
 #### Step 5b: Implement Closed-Loop Refinement Script (`projects/<name>/scripts/refine_<name>.py`)
 - Subclasses `harness.refiners.base_refiner.BaseRefinementEngine`.
+- Passes `generate_script_path` (resolved from `HARNESS_GENERATE_SCRIPT`) to enable automated procedural rebuilds when structural discrepancies arise.
 - Can be generated automatically via `harness.refiners.refiner_generator.RefinerGenerator` or tailored by the LLM/Agent.
 - Takes the analyzed geometry schema and detected material zones with **zero hardcoded objects**.
 - Implements `apply_adjustments(pass_num: int, recommendations: List[Dict[str, Any]]) -> bool`:
   1. Inspects the `recommendations` emitted by Stage 3 (`comparison_report.json`).
-  2. Maps corrective actions directly to the specific Blender objects and material nodes created in Step 5a.
-  3. Formulates targeted `bpy` updates (e.g. scale mesh vertices, nudge Principled BSDF base colors).
-  4. Returns `True` if adjustments were applied, or `False` if converged/no actions needed.
+  2. If structural recommendations are present, synchronizes updated target dimensions into `geometry_design_doc.json` so the generator incorporates them on rebuild.
+  3. Maps micro corrective actions directly to specific Blender objects and material nodes created in Step 5a.
+  4. Strictly converts all target sRGB colors to linear space (`srgb_to_linear`) before assigning to shader inputs.
+  5. Formulates targeted `bpy` updates (e.g. scale mesh vertices, adjust `LabelTint` color).
+  6. Returns `True` if adjustments were applied, or `False` if converged/no actions needed.
 - Registers `refine: "scripts/refine_<name>.py"` in `project.yaml`.
 
 ### Step 6: Run Stages 2 to 5 (Full Automated Loop)
 ```bash
-python -m harness run <name>
+py -m harness run <name>
 ```
-The harness will execute Stage 2 (Generate) $\to$ Stage Capture (14-camera 360° orbit & analysis) $\to$ Stage 3 (Compare) $\to$ Stage 4 (Refine using your project's `refine_<name>.py` loop until convergence) $\to$ Stage 5 (Diagnostic Report with 360° contact sheet montage).
+The harness will execute Stage 2 (Generate) $\to$ Stage Capture (14-camera 360° orbit & analysis) $\to$ Stage 3 (Compare) $\to$ Stage 4 (Refine using your project's `refine_<name>.py` loop until convergence, with auto-rebuild escalation) $\to$ Stage 5 (Diagnostic Report with 360° contact sheet montage).
 
 ---
 
@@ -200,21 +228,35 @@ The harness will execute Stage 2 (Generate) $\to$ Stage Capture (14-camera 360°
 
 The refinement engine (`harness/refiners/`) implements closed-loop proportional control:
 
-1. **Geometry Discrepancy Correction**:
+1. **Auto-Rebuild on Structural Recommendations**:
+   - `RenderGeometryComparator` flags recommendations with `"is_structural": True` and `"requires_rebuild": True` when:
+     - Aspect ratio deviation $> 3.0\%$.
+     - Component vertical height ratio error $> 8.0\%$ (or span delta $> 0.015$).
+     - Silhouette radial profile contour MAE $> 0.040$.
+   - When detected, `BaseRefinementEngine` escalates directly to `trigger_rebuild()`:
+     - Re-executes the procedural `generate_<name>.py` script in Blender over the socket connection.
+     - Safely replaces distorted geometry while preserving cameras and lights.
+     - Renders a clean baseline (`refine_pass_{pass}_rebuild.png`) and evaluates fresh metrics.
+     - Enforces a safety quota (`max_rebuilds = 2`) to prevent infinite rebuild oscillations.
+
+2. **Geometry Discrepancy Micro-Correction**:
    - Compares rendered silhouette against target radial profile (100 elevation slices).
    - If rendered radius at slice $i$ is smaller than target, computes $\Delta r_i = r_{target} - r_{rendered}$.
-   - Sends parameter adjustments to Blender to scale mesh vertices or profile curve control points.
+   - Sends parameter adjustments to Blender to scale mesh vertices or profile curve control points when within micro-adjustment limits.
 
-2. **Material & Color Correction**:
+3. **Material & Color Correction**:
    - Samples rendered pixel colors across functional component masks.
    - Calculates **$\Delta E_{00}$ (CIEDE2000)** between rendered color and target reference color.
-   - If $\Delta E_{00} > 3.0$, applies bidirectional correction:
-     $$C_{new} = \text{clamp}(C_{current} + \alpha \cdot (C_{target} - C_{rendered}), 0.0, 1.0)$$
-   - Updates `bpy.data.materials[...].node_tree.nodes["Principled BSDF"].inputs["Base Color"]`.
+   - Converts color corrections using canonical $sRGB \to \text{linear}$ transformation.
+   - Updates `LabelTint` node color or Principled BSDF `Base Color`.
 
-3. **Lighting & Exposure Calibration**:
-   - Evaluates background wall luminance and specular highlights.
-   - Dynamically adjusts key/fill light energy and camera position to eliminate shadows that distort color measurements.
+4. **Multi-Gate Convergence Enforcement**:
+   - Convergence strictly requires:
+     - Overall fidelity score $\ge 92.0\%$.
+     - Aspect ratio error $\le 2.0\%$.
+     - Component height ratio errors $\le 0.8\%$.
+     - Component color differences $\Delta E_{00} \le 6.5$.
+     - Contour profile MAE $\le 0.040$.
 
 ---
 
@@ -222,7 +264,11 @@ The refinement engine (`harness/refiners/`) implements closed-loop proportional 
 
 ### Issue 1: `Could not connect to Blender at localhost:9876`
 - **Cause**: Blender is not running or the add-on server is not activated.
-- **Resolution**: Ensure Blender is launched, the add-on **Interface: Blender MCP** is enabled in `Edit > Preferences > Add-ons`, and its server is started from the BlenderMCP sidebar panel ("Connect to MCP server"). Without installing, you can load the add-on for one session with `blender --python mcp_server/addon.py`, then start the server from the panel. Run `python -m harness doctor` to confirm the connection and version.
+- **Resolution**: Ensure Blender is launched, the add-on **Interface: Blender MCP** is enabled in `Edit > Preferences > Add-ons`, and its server is started from the BlenderMCP sidebar panel ("Connect to MCP server"). With the add-on enabled you can also start the server from the command line:
+  ```powershell
+  & "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --python-expr "import bpy; bpy.ops.blendermcp.start_server()"
+  ```
+  Run `python -m harness doctor` to confirm the connection, session token and version. If it reports `auth`, the harness and Blender disagree on the session token: delete `~/.blender_mcp/session.token`, restart the add-on server, or set the same `BLENDER_MCP_TOKEN` for both.
 
 ### Issue 2: Colors in Render Appear Too Bright / Washed Out
 - **Cause**: Blender's color management defaults to `AgX` or `Filmic`, applying nonlinear tone-mapping.
@@ -232,10 +278,17 @@ The refinement engine (`harness/refiners/`) implements closed-loop proportional 
   bpy.context.scene.view_settings.look = 'None'
   ```
 
-### Issue 3: Text or Details Blurry in Renders
-- **Cause**: Cycles/Eevee render samples too low or camera depth-of-field active.
-- **Resolution**: Disable DOF (`camera.data.dof.use_dof = False`) and set samples $\ge 128$.
+### Issue 3: Textures Block Material Color Tuning
+- **Cause**: In Blender, connecting an Image Texture directly to `Base Color` overrides socket inputs, preventing closed-loop color adjustments.
+- **Resolution**: Always insert a `ShaderNodeMix` (RGBA Multiply, Factor 1.0) named `LabelTint` between the texture and the BSDF.
 
-### Issue 4: Windows Unicode or Stdio Encoding Errors
+### Issue 4: Python Command Not Found in Windows PowerShell
+- **Cause**: Windows may not have `python` in system PATH or it invokes the Microsoft Store stub.
+- **Resolution**: Use `py` (the official Windows Python launcher):
+  ```powershell
+  py -m harness run <project_name>
+  ```
+
+### Issue 5: Windows Unicode or Stdio Encoding Errors
 - **Cause**: Windows cmd/powershell standard stream default code page (cp1252).
 - **Resolution**: Always set `PYTHONUTF8=1` in the process environment.

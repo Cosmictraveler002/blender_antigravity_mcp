@@ -21,9 +21,16 @@ def run_viewport_capture(params=None):
 
     resolution_x = params.get("resolution_x", 960)
     resolution_y = params.get("resolution_y", 540)
-    samples = params.get("samples", 64)
+    quality = params.get("quality", "high")
+    
+    if quality == "fast":
+        samples = params.get("samples_fast", 16)
+    else:
+        samples = params.get("samples_high", 64)
+        
     padding_factor = params.get("padding_factor", 1.25)
     camera_distance_factor = params.get("camera_distance_factor", 3.2)
+    filter_views = params.get("filter_views", "all")
 
     # Standard 14-angle orbit configuration
     default_configs = [
@@ -44,6 +51,10 @@ def run_viewport_capture(params=None):
     ]
 
     configs = params.get("viewports", default_configs)
+    
+    if filter_views == "primary_ortho":
+        configs = [cfg for cfg in configs if cfg.get("ortho", False)]
+        
     scene = bpy.context.scene
 
     # 1. Compute bounding box of all relevant mesh / geometry objects
@@ -145,7 +156,9 @@ def run_viewport_capture(params=None):
     rendered_viewports = []
 
     try:
-        orbit_radius = bbox_radius * camera_distance_factor
+        min_persp_factor = (1.0 / math.tan(math.radians(13.5))) * padding_factor
+        effective_dist_factor = max(camera_distance_factor, min_persp_factor)
+        orbit_radius = bbox_radius * effective_dist_factor
 
         for cfg in configs:
             name = cfg["name"]
@@ -174,12 +187,15 @@ def run_viewport_capture(params=None):
                 quat = direction.to_track_quat('-Z', 'Y')
                 cam_obj.rotation_euler = quat.to_euler()
 
+            aspect_ratio = float(resolution_x) / max(float(resolution_y), 1.0)
             if is_ortho:
                 cam_data.type = 'ORTHO'
+                cam_data.sensor_fit = 'VERTICAL'
                 cam_data.ortho_scale = max_dim * padding_factor * 1.25
             else:
                 cam_data.type = 'PERSP'
                 cam_data.lens = 50.0
+                cam_data.sensor_fit = 'VERTICAL'
 
             out_filename = f"viewport_{name}.png"
             out_filepath = os.path.normpath(os.path.join(output_dir, out_filename))

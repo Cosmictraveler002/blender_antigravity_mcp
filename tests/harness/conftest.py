@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 
@@ -17,23 +18,47 @@ if REPO_ROOT not in sys.path:
 # Fake Blender add-on server
 # ---------------------------------------------------------------------------
 
+TEST_TOKEN = "test-session-token"
+
+
+def frame(obj) -> bytes:
+    payload = json.dumps(obj).encode("utf-8")
+    return struct.pack(">I", len(payload)) + payload
+
+
+def read_framed(sock):
+    """Read one length-prefixed JSON message (None on EOF)."""
+    def exact(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+    header = exact(4)
+    if header is None:
+        return None
+    return json.loads(exact(struct.unpack(">I", header)[0]))
+
+
 class FakeBlenderServer:
     """
-    Minimal stand-in for the add-on socket server.
+    Minimal stand-in for the add-on socket server (length-prefixed protocol).
 
     mode:
-      "ndjson"  - reply with JSON + newline (current add-on)
-      "legacy"  - reply with bare JSON, no newline (older add-on)
-      "chunked" - newline reply sent in small pieces
+      "framed"  - length-prefixed reply (current add-on)
+      "legacy"  - bare JSON reply, no prefix (older add-on)
+      "chunked" - framed reply sent in 7-byte pieces
       "silent"  - accept the request, never reply (timeout case)
-      "garbage" - reply with invalid JSON + newline
+      "garbage" - framed reply that isn't JSON
+      "huge"    - header announcing a payload over the 64 MB cap
     """
 
-    def __init__(self, mode="ndjson", response=None):
+    def __init__(self, mode="framed", response=None):
         self.mode = mode
         self.response = response or {"status": "success", "result": {"executed": True, "result": "hello\n"}}
         self.requests = []
-        self.raw_requests = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
@@ -55,30 +80,28 @@ class FakeBlenderServer:
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _handle(self, conn):
-        buf = b""
         conn.settimeout(5)
         try:
-            while b"\n" not in buf:
-                chunk = conn.recv(65536)
-                if not chunk:
-                    return
-                buf += chunk
-            self.raw_requests.append(buf)
-            self.requests.append(json.loads(buf.split(b"\n", 1)[0]))
+            request = read_framed(conn)
+            if request is None:
+                return
+            self.requests.append(request)
             body = json.dumps(self.response).encode("utf-8")
-            if self.mode == "ndjson":
-                conn.sendall(body + b"\n")
+            if self.mode == "framed":
+                conn.sendall(frame(self.response))
             elif self.mode == "legacy":
                 conn.sendall(body)
                 self._stop.wait(1.0)  # legacy add-on keeps the socket open
             elif self.mode == "chunked":
-                data = body + b"\n"
+                data = frame(self.response)
                 for i in range(0, len(data), 7):
                     conn.sendall(data[i:i + 7])
             elif self.mode == "silent":
                 self._stop.wait(10)
             elif self.mode == "garbage":
-                conn.sendall(b"{not json\n")
+                conn.sendall(struct.pack(">I", 9) + b"{not json")
+            elif self.mode == "huge":
+                conn.sendall(struct.pack(">I", 65 * 1024 * 1024))
         except OSError:
             pass
         finally:
@@ -89,11 +112,22 @@ class FakeBlenderServer:
         self._sock.close()
 
 
+@pytest.fixture(autouse=True)
+def isolated_session_token(monkeypatch, tmp_path_factory):
+    """Never read or write the real ~/.blender_mcp token during tests."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BLENDER_MCP_TOKEN", TEST_TOKEN)
+    monkeypatch.delenv("BLENDER_MCP_DISABLE_AUTH", raising=False)
+    return TEST_TOKEN
+
+
 @pytest.fixture
 def fake_blender():
     servers = []
 
-    def factory(mode="ndjson", response=None):
+    def factory(mode="framed", response=None):
         srv = FakeBlenderServer(mode=mode, response=response)
         servers.append(srv)
         return srv

@@ -1,7 +1,7 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
 **Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 next
-**Branch:** `claude/repo-review-pipelines-4c1xoh`
+**Branch:** `claude/repo-review-pipelines-4c1xoh` (based on `features`, which is now the main line; `main` is behind it)
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
 ---
@@ -21,7 +21,7 @@
 | AI texture generation | **Nano Banana** (Gemini 2.5 Flash Image; model id configurable for newer versions). Without API access the harness writes the exact prompt plus input crops to a `texture_requests/` folder so the user can generate the image and drop it back in |
 | Blender support | **3.6 LTS through 5.x**, with run-time capability discovery instead of per-version branches; newer untested majors run with a warning |
 | Legacy code | `legacy_src/` deleted (recoverable from git history) |
-| Benchmark | **`projects/nexus_camera`** (Nexus Mirrorless Camera, 6-view grid sheet) is the main test subject and benchmark; it lives on the `features` branch, see §11 |
+| Benchmark | **`projects/nexus_camera`** (Nexus Mirrorless Camera, 6-view grid sheet) is the main test subject and benchmark; see §11 |
 
 ### Where tests run
 | Test type | Runs where |
@@ -47,11 +47,12 @@
 **Acceptance:** `pytest` passes; a 5-minute dummy Blender job returns cleanly or times out with a readable error; `grep` finds no secrets or absolute user paths.
 
 **Stage 0 status:**
-- Done: 0.1–0.6. Socket client and add-on use newline-delimited JSON (older clients and add-ons still work), configurable timeouts with a structured error contract, `send_blender_script` injects env + `__file__` + `__name__`, `ProjectDefinition.harness_env()` is the single env contract, version comes from `harness.__version__`, capture has its own `viewport_capture.timeout` (default 1800 s).
+- Done: 0.1–0.6. Socket protocol is the one from `features` (4-byte big-endian length prefix, bare-JSON fallback for old clients, session token from `BLENDER_MCP_TOKEN` or `~/.blender_mcp/session.token`, loopback only); the harness client speaks it with configurable timeouts with a structured error contract, `send_blender_script` injects env + `__file__` + `__name__`, `ProjectDefinition.harness_env()` is the single env contract, version comes from `harness.__version__`, capture has its own `viewport_capture.timeout` (default 1800 s).
 - Removed: root `addon.py` / `server.py` duplicates, `iterative_blender_loop.py` (hardcoded `C:/Users/...` paths), the cloud/MatSynth demo modules (fabricated URLs, hardcoded Rodin key).
 - Not changed: `mcp_server/addon.py` still embeds the upstream add-on's public Rodin free-trial key, which its Hyper3D "free trial" option depends on.
 - Also removed after review: `legacy_src/` (old telemetry-based server) and its stale `.gitignore` entry.
-- Tests: 49 pass (including the add-on socket handler run against a stubbed `bpy`), 3 strict `known_defect` xfails (profile length mismatch, sRGB in linear sockets, palette crash on flat-colour images), 4 live-Blender tests skipped here. **To do on your machine:** `python -m harness doctor` and `pytest -m blender` with the reinstalled add-on.
+- Merged onto `features`: the harness client's error contract (`error_type` now also has `auth`), env injection and timeouts sit on top of the length-prefixed protocol; the MCP server reconnects once on a stale socket (the add-on drops idle clients after 30 s) and reads `BLENDER_TIMEOUT` (default 180 s) instead of a hardcoded 30 s; `stage_generate` passes `harness_env()` in both execution modes; `PolyHavenClient` accepts `cache_dir` (the PBR engine crashed with a `TypeError`); `features`' tests moved under `tests/harness/`.
+- Tests: 72 pass (including the add-on socket handler and the MCP server connection against a fake length-prefixed Blender), 2 strict `known_defect` xfails (sRGB in linear sockets, palette crash on flat-colour images; the profile length mismatch was fixed on `features` and is now a regression test), 4 live-Blender tests skipped here. **To do on your machine:** `python -m harness doctor` and `pytest -m blender` with the reinstalled add-on.
 
 ---
 
@@ -225,11 +226,12 @@ Stages 1, 2 and 5 can be tested completely without Blender, so most of the work 
 
 ## 10. Open decisions
 
-1. **Integration base:** see §11.
+1. **Integration base:** settled: `features` is the main line. `main` should be fast-forwarded to it (or this branch merged into it) when you're ready.
+2. **Root `addon.py` proxy:** on `features` the root `addon.py` imports `mcp_server.addon`. Installed in Blender as a single file, that import fails because the repo isn't on Blender's path. Install `mcp_server/addon.py` directly (as the README says), or we make the root file a real copy again.
 
 ## 11. Benchmark: `nexus_camera`
 
-**Where it is:** `projects/nexus_camera` exists only on the `features` branch (9 commits dated 2026-09-18: SVBRDF runtime, objective generator, multi-POV photogrammetry, nexus_camera, "architectural hardening"). `main`, which this review and Stage 0 are based on, doesn't have it, and `features` rewrites many of the files reviewed here (comparator, geometry analyzer, PBR engine, client, add-on, MCP server).
+**Where it is:** `projects/nexus_camera`, which came in with `features` (now merged into this branch).
 
 **Why it is a good benchmark**
 - Six registered views (front, rear, left, top, bottom/three-quarter, hero) on a plain grey backdrop: ideal for matting and for multi-view comparison.

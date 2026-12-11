@@ -70,7 +70,8 @@ def run_refinement(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
             env=env,
             capture_output=True,
             text=True,
-            cwd=os.getcwd()
+            cwd=os.getcwd(),
+            timeout=300
         )
 
         if proc.stdout:

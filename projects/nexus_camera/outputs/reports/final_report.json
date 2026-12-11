@@ -1,0 +1,30 @@
+{
+  "project_name": "Nexus Mirrorless Camera",
+  "project_version": "1.0.0",
+  "object_type": "camera",
+  "timestamp": "2026-09-18T11:50:51.660184",
+  "stages_completed": [
+    "analyze",
+    "generate",
+    "capture",
+    "compare",
+    "refine",
+    "report"
+  ],
+  "verdicts": {
+    "viewport_capture": "PASS",
+    "comparison": "FAIL",
+    "refinement": "FAIL",
+    "overall": "FAIL"
+  },
+  "summary": {
+    "viewport_health_score": 100.0,
+    "viewports_analyzed": 14,
+    "comparison_score": 71.26,
+    "total_iterations": 7,
+    "refinement_score": 45.18,
+    "geometry_score": 45.18,
+    "color_score": 0.0,
+    "refinement_status": "completed"
+  }
+}

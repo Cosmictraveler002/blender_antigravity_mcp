@@ -15,7 +15,7 @@ from harness.blender.client import (
 )
 
 
-@pytest.mark.parametrize("mode", ["ndjson", "legacy", "chunked"])
+@pytest.mark.parametrize("mode", ["framed", "legacy", "chunked"])
 def test_reads_all_framings(fake_blender, mode):
     srv = fake_blender(mode)
     res = send_blender_code("print('hello')", host="127.0.0.1", port=srv.port, timeout=5)
@@ -23,17 +23,28 @@ def test_reads_all_framings(fake_blender, mode):
     assert get_stdout(res) == "hello\n"
 
 
-def test_request_is_newline_delimited(fake_blender):
-    srv = fake_blender("ndjson")
+def test_request_is_length_prefixed_with_token(fake_blender, isolated_session_token):
+    srv = fake_blender("framed")
     send_blender_code("x = 1\nprint(x)", host="127.0.0.1", port=srv.port, timeout=5)
-    raw = srv.raw_requests[0]
-    assert raw.endswith(b"\n") and raw.count(b"\n") == 1  # code newlines are escaped
-    assert srv.requests[0] == {"type": "execute_code", "params": {"code": "x = 1\nprint(x)"}}
+    assert srv.requests[0] == {"type": "execute_code", "params": {"code": "x = 1\nprint(x)"},
+                               "token": isolated_session_token}
+
+
+def test_token_read_from_file(fake_blender, monkeypatch, tmp_path):
+    monkeypatch.delenv("BLENDER_MCP_TOKEN")
+    token_dir = tmp_path / "home2" / ".blender_mcp"
+    token_dir.mkdir(parents=True)
+    (token_dir / "session.token").write_text("from-file\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home2"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home2"))
+    srv = fake_blender("framed")
+    send_blender_code("pass", host="127.0.0.1", port=srv.port, timeout=5)
+    assert srv.requests[0]["token"] == "from-file"
 
 
 def test_large_response(fake_blender):
     big = "x" * 2_000_000
-    srv = fake_blender("ndjson", response={"status": "success", "result": {"executed": True, "result": big}})
+    srv = fake_blender("framed", response={"status": "success", "result": {"executed": True, "result": big}})
     res = send_blender_code("pass", host="127.0.0.1", port=srv.port, timeout=10)
     assert get_stdout(res) == big
 
@@ -53,14 +64,22 @@ def test_timeout_returns_error_quickly(fake_blender):
     assert "BLENDER_TIMEOUT" in res["message"]
 
 
-def test_malformed_response_is_protocol_error(fake_blender):
-    srv = fake_blender("garbage")
+@pytest.mark.parametrize("mode", ["garbage", "huge"])
+def test_malformed_response_is_protocol_error(fake_blender, mode):
+    srv = fake_blender(mode)
     res = send_blender_code("pass", host="127.0.0.1", port=srv.port, timeout=2)
     assert res["error_type"] == "protocol"
 
 
+def test_auth_failure_is_tagged(fake_blender):
+    srv = fake_blender("framed", response={"status": "error",
+                                           "message": "Authentication failed: invalid or missing session token"})
+    res = send_blender_code("pass", host="127.0.0.1", port=srv.port, timeout=2)
+    assert res["error_type"] == "auth"
+
+
 def test_execution_error_is_tagged(fake_blender):
-    srv = fake_blender("ndjson", response={"status": "error", "message": "Code execution error: boom"})
+    srv = fake_blender("framed", response={"status": "error", "message": "Code execution error: boom"})
     res = send_blender_code("raise", host="127.0.0.1", port=srv.port, timeout=2)
     assert is_error(res) and res["error_type"] == "execution"
     assert get_stdout(res) == ""
@@ -114,7 +133,7 @@ def test_preamble_without_main(monkeypatch):
 
 
 def test_send_blender_script_prepends_context(fake_blender, tmp_path):
-    srv = fake_blender("ndjson")
+    srv = fake_blender("framed")
     script = tmp_path / "generate_demo.py"
     script.write_text("print('built')\n", encoding="utf-8")
     res = send_blender_script(str(script), env={"HARNESS_RENDER_DIR": "/r"},

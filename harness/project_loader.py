@@ -27,6 +27,9 @@ class ProjectDefinition:
     generate_script: Optional[str] = None
     verify_script: Optional[str] = None
     refine_script: Optional[str] = None
+    objective_script: Optional[str] = None
+
+    execution_mode: str = "socket_client"
 
     # Override-able config
     convergence: Optional[ConvergenceConfig] = None
@@ -69,6 +72,7 @@ class ProjectDefinition:
             "HARNESS_GEOM_JSON": os.path.join(self.specs_dir, "geometry_design_doc.json"),
             "HARNESS_COLOR_JSON": os.path.join(self.specs_dir, "color_texture_design_doc.json"),
             "HARNESS_MASTER_SPEC_JSON": os.path.join(self.specs_dir, "master_3d_design_specification.json"),
+            "HARNESS_MULTI_POV_JSON": os.path.join(self.specs_dir, "multi_pov_dimensional_specification.json"),
             "HARNESS_MATERIAL_MANIFEST": os.path.join(self.specs_dir, "material_manifest.json"),
             "HARNESS_RENDER_DIR": self.renders_dir,
             "HARNESS_VIEWPORT_DIR": self.viewports_dir,
@@ -78,6 +82,8 @@ class ProjectDefinition:
             "HARNESS_MAX_ITERATIONS": str(convergence.max_iterations),
             "HARNESS_CONVERGENCE_THRESHOLD": str(convergence.geometry_score_threshold * 100),
             "HARNESS_CIEDE2000_THRESHOLD": str(convergence.ciede2000_threshold),
+            "HARNESS_GENERATE_SCRIPT": self.generate_script or "",
+            "HARNESS_OBJECTIVE_SCRIPT": self.objective_script or "",
             "BLENDER_HOST": config.blender.host,
             "BLENDER_PORT": str(config.blender.port),
             "BLENDER_TIMEOUT": str(config.blender.timeout),
@@ -146,6 +152,9 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
         refine_script = _resolve_path(project_dir, scripts["refine"])
     elif verify_script:
         refine_script = verify_script
+    objective_script = None
+    if "objective" in scripts:
+        objective_script = _resolve_path(project_dir, scripts["objective"])
 
     # Parse convergence overrides
     convergence = None
@@ -192,6 +201,8 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
         generate_script=gen_script,
         verify_script=verify_script,
         refine_script=refine_script,
+        objective_script=objective_script,
+        execution_mode=cfg.get("execution_mode", "socket_client"),
         convergence=convergence,
         render=render,
         viewport=viewport,

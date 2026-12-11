@@ -1,0 +1,256 @@
+{
+  "meta": {
+    "source_image": "C:\\Users\\PC\\myapps\\Blender works\\projects\\nexus_camera\\reference\\front_view.png",
+    "framework_version": "4.0.0",
+    "coordinate_system": {
+      "origin": "BASE_CENTER_ON_GROUND (Z=0.0)",
+      "axis_orientation": "X=RIGHT, Y=FORWARD (camera facing), Z=VERTICAL UP",
+      "unit_normalization": "WIDTH=2.0 BU, HEIGHT=1.502 BU, SCALE_FACTOR=0.00995"
+    }
+  },
+  "overall_bounds_bu": {
+    "width_bu": 2.0,
+    "depth_bu": 2.0,
+    "height_bu": 1.502,
+    "aspect_ratio": 0.751
+  },
+  "front_elevation": {
+    "camera_recommended": {
+      "angle_deg": 0.0,
+      "target_z_bu": 0.75,
+      "distance_bu": 3.3
+    },
+    "sections": [
+      {
+        "component_id": "comp_upper_structure",
+        "name": "Upper Structure & Viewfinder Prism",
+        "category": "closure",
+        "z_range_normalized": [
+          0.841,
+          1.0
+        ],
+        "z_center_bu": 1.382,
+        "height_bu": 0.239,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#343336",
+        "notes": ""
+      },
+      {
+        "component_id": "comp_main_body",
+        "name": "Camera Chassis",
+        "category": "closure",
+        "z_range_normalized": [
+          0.132,
+          0.841
+        ],
+        "z_center_bu": 0.73,
+        "height_bu": 1.065,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#353438",
+        "notes": ""
+      },
+      {
+        "component_id": "comp_handgrip",
+        "name": "Handgrip Rubber",
+        "category": "enclosure",
+        "z_range_normalized": [
+          0.099,
+          0.132
+        ],
+        "z_center_bu": 0.174,
+        "height_bu": 0.05,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#1E1E20",
+        "notes": ""
+      },
+      {
+        "component_id": "comp_lens_barrel",
+        "name": "Lens Barrel & Focus Ring",
+        "category": "enclosure",
+        "z_range_normalized": [
+          0.066,
+          0.099
+        ],
+        "z_center_bu": 0.125,
+        "height_bu": 0.05,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#2A292C",
+        "notes": ""
+      },
+      {
+        "component_id": "comp_lens_front_element",
+        "name": "Front Optical Glass Element",
+        "category": "enclosure",
+        "z_range_normalized": [
+          0.033,
+          0.066
+        ],
+        "z_center_bu": 0.075,
+        "height_bu": 0.05,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#18241D",
+        "notes": ""
+      },
+      {
+        "component_id": "comp_base_section",
+        "name": "Base Section",
+        "category": "structural_base",
+        "z_range_normalized": [
+          0.0,
+          0.033
+        ],
+        "z_center_bu": 0.026,
+        "height_bu": 0.05,
+        "width_bu": 2.0,
+        "center_offset_x_bu": 0.0,
+        "color_hex": "#353438",
+        "notes": ""
+      }
+    ]
+  },
+  "blender_target_transforms": {
+    "comp_upper_structure": {
+      "display_name": "Upper Structure & Viewfinder Prism",
+      "location": [
+        0.0,
+        0.0,
+        1.382
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.119
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        0.239
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "comp_main_body": {
+      "display_name": "Camera Chassis",
+      "location": [
+        0.0,
+        0.0,
+        0.73
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.532
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        1.065
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "comp_handgrip": {
+      "display_name": "Handgrip Rubber",
+      "location": [
+        0.0,
+        0.0,
+        0.174
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.025
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        0.05
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "comp_lens_barrel": {
+      "display_name": "Lens Barrel & Focus Ring",
+      "location": [
+        0.0,
+        0.0,
+        0.125
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.025
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        0.05
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "comp_lens_front_element": {
+      "display_name": "Front Optical Glass Element",
+      "location": [
+        0.0,
+        0.0,
+        0.075
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.025
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        0.05
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "comp_base_section": {
+      "display_name": "Base Section",
+      "location": [
+        0.0,
+        0.0,
+        0.026
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        0.025
+      ],
+      "dimensions_bu": [
+        2.0,
+        2.0,
+        0.05
+      ],
+      "rotation_euler_deg": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  }
+}

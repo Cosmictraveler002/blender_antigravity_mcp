@@ -15,11 +15,10 @@ from PIL import Image
 
 from tests.harness.synthetic import compose_rgba, radial_profile_silhouette
 
-pytestmark = pytest.mark.known_defect
 
 
-@pytest.mark.xfail(strict=True, reason="Stage 5: comparator samples 101 levels, analyzer writes 100, so the profile comparison never runs")
 def test_radial_profile_lengths_match(tmp_path):
+    """Regression: was a Stage 5 defect (101 vs 100 levels), fixed on `features`."""
     from harness.analyzers.geometry_analyzer import GeometryAnalyzer
     from harness.comparators.render_geometry_comparator import RenderGeometryComparator
 
@@ -36,6 +35,7 @@ def test_radial_profile_lengths_match(tmp_path):
     assert len(rendered["radial_profile_mesh"]) == len(target)
 
 
+@pytest.mark.known_defect
 @pytest.mark.xfail(strict=True, reason="Stage 2: base_color_rgba holds display sRGB but is written to linear shader sockets")
 def test_bsdf_base_color_is_linear(tmp_path):
     from harness.analyzers.color_texture_analyzer import ColorTextureAnalyzer
@@ -57,6 +57,7 @@ def test_bsdf_base_color_is_linear(tmp_path):
     assert rgba[:3] == pytest.approx(list(expected), abs=0.01)
 
 
+@pytest.mark.known_defect
 @pytest.mark.xfail(strict=True, reason="Stage 2: palette k-means indexes past bincount when the image has fewer distinct colours than k")
 def test_palette_handles_flat_colour_image(tmp_path):
     from harness.analyzers.color_texture_analyzer import ColorTextureAnalyzer

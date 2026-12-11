@@ -3,29 +3,33 @@ Blender Socket Client
 =====================
 Sends Python code to the Blender MCP add-on (``mcp_server/addon.py``) over TCP.
 
-Wire protocol
--------------
-* Requests are one JSON object followed by ``\\n`` (newline-delimited JSON).
-* Responses from the current add-on end with ``\\n``. Responses from older
-  add-ons have no delimiter; the client still accepts those.
+Wire protocol (shared with ``mcp_server/addon.py`` and ``mcp_server/server.py``)
+-------------------------------------------------------------------------------
+* Every message is a 4-byte big-endian length followed by that many bytes of
+  UTF-8 JSON. Payloads are capped at 64 MB.
+* Older add-ons answer with bare JSON (no length prefix); the client detects
+  that from the first byte and still accepts it.
+* Requests carry the session token (``BLENDER_MCP_TOKEN`` or
+  ``~/.blender_mcp/session.token``, written by the add-on) as ``"token"``.
 
 Error contract
 --------------
 ``send_blender_code`` never raises for transport problems. It always returns a
 dict. Failures look like::
 
-    {"status": "error", "error_type": "connection" | "timeout" | "protocol",
+    {"status": "error", "error_type": "connection" | "timeout" | "protocol" | "auth",
      "message": "..."}
 
 Errors raised by the executed code come back from the add-on as
 ``{"status": "error", "message": ...}`` (``error_type`` is set to
-``"execution"`` by this client).
+``"execution"`` by this client, or ``"auth"`` when the session token is rejected).
 """
 
 import argparse
 import json
 import os
 import socket
+import struct
 import sys
 from typing import Any, Dict, Mapping, Optional
 
@@ -34,6 +38,8 @@ DEFAULT_PORT = 9876
 DEFAULT_TIMEOUT = 60.0
 _CONNECT_TIMEOUT = 10.0
 _RECV_CHUNK = 65536
+MAX_PAYLOAD_SIZE = 64 * 1024 * 1024
+_LEGACY_FIRST_BYTES = (ord("{"), ord(" "), ord("\t"), ord("\r"), ord("\n"))
 
 
 def _default_host() -> str:
@@ -48,34 +54,56 @@ def _default_timeout() -> float:
     return float(os.getenv("BLENDER_TIMEOUT", str(DEFAULT_TIMEOUT)))
 
 
+def get_session_token() -> str:
+    """Session token written by the add-on (env var wins over the token file)."""
+    token = os.environ.get("BLENDER_MCP_TOKEN")
+    if not token:
+        token_file = os.path.join(os.path.expanduser("~"), ".blender_mcp", "session.token")
+        if os.path.isfile(token_file):
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    token = f.read().strip()
+            except OSError:
+                pass
+    return token or ""
+
+
 def _error(error_type: str, message: str) -> Dict[str, Any]:
     return {"status": "error", "error_type": error_type, "message": message}
 
 
-def _read_response(sock: socket.socket) -> Dict[str, Any]:
-    """Read one response: newline-delimited, or a bare JSON object (legacy add-on)."""
-    buf = b""
-    while True:
-        chunk = sock.recv(_RECV_CHUNK)
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(min(n - len(buf), _RECV_CHUNK))
         if not chunk:
-            break
-        buf += chunk
-        nl = buf.find(b"\n")
-        if nl != -1:
-            return json.loads(buf[:nl].decode("utf-8"))
-        # Legacy add-on: no delimiter. Only attempt a parse when the buffer could
-        # be complete, so large responses don't trigger a parse per chunk.
-        if buf.rstrip().endswith(b"}"):
-            try:
-                return json.loads(buf.decode("utf-8"))
-            except json.JSONDecodeError:
-                continue
-    if buf.strip():
-        try:
-            return json.loads(buf.decode("utf-8"))
-        except json.JSONDecodeError:
-            pass
-    raise ConnectionError("Connection closed before a complete response was received")
+            raise ConnectionError(f"Connection closed after {len(buf)} of {n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_response(sock: socket.socket) -> Dict[str, Any]:
+    """Read one response: length-prefixed, or bare JSON from an older add-on."""
+    header = _recv_exact(sock, 4)
+    if header[0] in _LEGACY_FIRST_BYTES:
+        buf = bytearray(header)
+        while True:
+            # Only attempt a parse when the buffer could be complete.
+            if bytes(buf).rstrip().endswith(b"}"):
+                try:
+                    return json.loads(buf.decode("utf-8"))
+                except json.JSONDecodeError:
+                    pass
+            chunk = sock.recv(_RECV_CHUNK)
+            if not chunk:
+                raise ConnectionError("Connection closed before a complete response was received")
+            buf.extend(chunk)
+            if len(buf) > MAX_PAYLOAD_SIZE:
+                raise ValueError(f"Response exceeds {MAX_PAYLOAD_SIZE} bytes")
+    length = struct.unpack(">I", header)[0]
+    if length > MAX_PAYLOAD_SIZE:
+        raise ValueError(f"Response length {length} exceeds {MAX_PAYLOAD_SIZE} bytes")
+    return json.loads(_recv_exact(sock, length).decode("utf-8"))
 
 
 def send_command(
@@ -101,8 +129,12 @@ def send_command(
 
     try:
         sock.settimeout(timeout)
-        payload = json.dumps({"type": command_type, "params": params or {}}) + "\n"
-        sock.sendall(payload.encode("utf-8"))
+        command: Dict[str, Any] = {"type": command_type, "params": params or {}}
+        token = get_session_token()
+        if token:
+            command["token"] = token
+        payload = json.dumps(command).encode("utf-8")
+        sock.sendall(struct.pack(">I", len(payload)) + payload)
         response = _read_response(sock)
     except socket.timeout:
         return _error(
@@ -112,7 +144,7 @@ def send_command(
         )
     except (ConnectionError, OSError) as e:
         return _error("protocol", f"Connection to Blender failed: {e}")
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
         return _error("protocol", f"Malformed response from Blender: {e}")
     finally:
         try:
@@ -123,7 +155,8 @@ def send_command(
     if not isinstance(response, dict):
         return _error("protocol", f"Unexpected response type from Blender: {type(response).__name__}")
     if response.get("status") == "error":
-        response.setdefault("error_type", "execution")
+        message = str(response.get("message", ""))
+        response.setdefault("error_type", "auth" if message.startswith("Authentication failed") else "execution")
     return response
 
 

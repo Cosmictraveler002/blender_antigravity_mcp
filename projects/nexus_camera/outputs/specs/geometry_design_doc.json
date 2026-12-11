@@ -1,0 +1,54 @@
+{
+  "model_architecture": "multi_viewpoint_nexus_camera",
+  "calibration_anchor": "Lens Bezel \u00d855 Filter Thread = 55.0 mm / Outer Bezel = 65.0 mm",
+  "scale_factor_mm_per_pixel": 0.691489,
+  "chassis_dimensions_mm": {
+    "width": 146.6,
+    "height": 83.0,
+    "depth": 51.9,
+    "aspect_ratio_h_w": 0.5662
+  },
+  "lens_dimensions_mm": {
+    "outer_diameter": 65.0,
+    "filter_thread": 55.0,
+    "barrel_length": 74.7,
+    "optical_center_offset_x": 17.3,
+    "optical_center_offset_z": 1.4
+  },
+  "viewfinder_dimensions_mm": {
+    "width_base": 36.0,
+    "height": 22.1,
+    "depth": 37.3
+  },
+  "grip_dimensions_mm": {
+    "width": 34.6,
+    "height": 83.0,
+    "protrusion": 24.2
+  },
+  "display_dimensions_mm": {
+    "lcd_width": 73.3,
+    "lcd_height": 49.8,
+    "aspect_ratio": "3:2"
+  },
+  "coherence_pass_rate": "7/7 verified (100%)",
+  "multi_pov_generator_constants": {
+    "BODY_W": 146.6,
+    "BODY_H": 83.0,
+    "BODY_D": 51.9,
+    "GRIP_W": 34.6,
+    "GRIP_H": 83.0,
+    "GRIP_PROTRUSION": 24.2,
+    "PRISM_W": 36.0,
+    "PRISM_H": 22.1,
+    "PRISM_D": 37.3,
+    "LENS_DIAMETER": 65.0,
+    "LENS_LENGTH": 74.7,
+    "LENS_CX": 17.3,
+    "LENS_CZ": 1.4,
+    "LCD_W": 73.3,
+    "LCD_H": 49.8,
+    "MODE_DIAL_D": 14.5,
+    "EXP_DIAL_D": 13.1,
+    "SCALE_MM_PER_PX": 0.691489
+  }
+}

@@ -85,7 +85,7 @@ def test_probe_via_fake_server(fake_blender):
     stdout = ('__HARNESS_PROBE__{"version": [4, 2, 0], "version_string": "4.2.0", "engines": ["CYCLES"],'
               ' "eevee_engine": "BLENDER_EEVEE_NEXT", "geometry_types": ["MESH"], "view_transforms": ["Standard"],'
               ' "current_engine": "CYCLES", "background": false}__HARNESS_PROBE_END__')
-    srv = fake_blender("ndjson", response={"status": "success", "result": {"executed": True, "result": stdout}})
+    srv = fake_blender("framed", response={"status": "success", "result": {"executed": True, "result": stdout}})
     info = probe_blender(host="127.0.0.1", port=srv.port, timeout=5)
     assert info["status"] == "success"
     assert info["support"]["status"] == "supported"
