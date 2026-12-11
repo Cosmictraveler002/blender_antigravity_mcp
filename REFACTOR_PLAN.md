@@ -20,7 +20,8 @@
 | Segmentation model | Local model allowed, **total weights ≤ 1.5–2 GB** (BiRefNet-class matting + SAM-class box-to-mask fit this) |
 | AI texture generation | **Nano Banana** (Gemini 2.5 Flash Image; model id configurable for newer versions). Without API access the harness writes the exact prompt plus input crops to a `texture_requests/` folder so the user can generate the image and drop it back in |
 | Blender support | **3.6 LTS through 5.x**, with run-time capability discovery instead of per-version branches; newer untested majors run with a warning |
-| Still open | `legacy_src/` delete vs. archive; bottle as the primary test project |
+| Legacy code | `legacy_src/` deleted (recoverable from git history) |
+| Benchmark | **`projects/nexus_camera`** (Nexus Mirrorless Camera, 6-view grid sheet) is the main test subject and benchmark; it lives on the `features` branch, see §11 |
 
 ### Where tests run
 | Test type | Runs where |
@@ -48,7 +49,8 @@
 **Stage 0 status:**
 - Done: 0.1–0.6. Socket client and add-on use newline-delimited JSON (older clients and add-ons still work), configurable timeouts with a structured error contract, `send_blender_script` injects env + `__file__` + `__name__`, `ProjectDefinition.harness_env()` is the single env contract, version comes from `harness.__version__`, capture has its own `viewport_capture.timeout` (default 1800 s).
 - Removed: root `addon.py` / `server.py` duplicates, `iterative_blender_loop.py` (hardcoded `C:/Users/...` paths), the cloud/MatSynth demo modules (fabricated URLs, hardcoded Rodin key).
-- Not changed: `mcp_server/addon.py` still embeds the upstream add-on's public Rodin free-trial key, which its Hyper3D "free trial" option depends on; `legacy_src/` is kept until you decide.
+- Not changed: `mcp_server/addon.py` still embeds the upstream add-on's public Rodin free-trial key, which its Hyper3D "free trial" option depends on.
+- Also removed after review: `legacy_src/` (old telemetry-based server) and its stale `.gitignore` entry.
 - Tests: 49 pass (including the add-on socket handler run against a stubbed `bpy`), 3 strict `known_defect` xfails (profile length mismatch, sRGB in linear sockets, palette crash on flat-colour images), 4 live-Blender tests skipped here. **To do on your machine:** `python -m harness doctor` and `pytest -m blender` with the reinstalled add-on.
 
 ---
@@ -223,5 +225,28 @@ Stages 1, 2 and 5 can be tested completely without Blender, so most of the work 
 
 ## 10. Open decisions
 
-1. **Legacy code:** delete `legacy_src/` (it stays in git history) or move it to an archive branch? Root duplicates are already removed.
-2. **Project-specific logic:** is the bottle project the main test case? Its landmark code would move to `projects/bottle/hooks.py`.
+1. **Integration base:** see §11.
+
+## 11. Benchmark: `nexus_camera`
+
+**Where it is:** `projects/nexus_camera` exists only on the `features` branch (9 commits dated 2026-09-18: SVBRDF runtime, objective generator, multi-POV photogrammetry, nexus_camera, "architectural hardening"). `main`, which this review and Stage 0 are based on, doesn't have it, and `features` rewrites many of the files reviewed here (comparator, geometry analyzer, PBR engine, client, add-on, MCP server).
+
+**Why it is a good benchmark**
+- Six registered views (front, rear, left, top, bottom/three-quarter, hero) on a plain grey backdrop: ideal for matting and for multi-view comparison.
+- Not rotationally symmetric, with many small parts, so it breaks every bottle assumption (radial profile, horizontal "tiers", single silhouette).
+- Mixed materials: textured leatherette grip, matte and metal body, glass lens with coatings, LCD screen, printed text and logos. It exercises every texture source in Stage 2 (alpha tiles, decals, flat, library).
+
+**Issues already visible in the reference set**
+- The per-view crops (`front_view.png` etc.) are only 511×185 px and still include the "GRID 0x" label text in the top-left corner, which segmentation will pick up as foreground. Stage 1 must crop the grid sheet itself (detect cell borders, drop labels) and prefer a higher-resolution source if you have one.
+- The views come from an image generator, so they aren't guaranteed to be geometrically consistent with each other (small proportion drift between views). Multi-view metrics need a tolerance, and the benchmark should record per-view agreement rather than assume a single true shape.
+
+**How each stage will use it**
+| Stage | Benchmark measurement |
+|---|---|
+| 1 Analyze | Mask IoU per view vs. hand-checked masks for 2 views; component masks for grip, body, lens, screen, top plate |
+| 2 Materials | ΔE₀₀ of per-component albedo vs. reference; decals extracted for logo, lens ring text, LCD |
+| 4 Capture | All 14 views framed without clipping; matched cameras for the 6 reference views |
+| 5 Compare | Per-view silhouette IoU and per-component ΔE for the 6 reference views |
+| 6 Refine | Score improves monotonically (or rolls back) across passes on this project |
+
+A `benchmark` pytest marker will run these against the project and write `outputs/reports/benchmark.json`, so every stage reports before/after numbers on the same subject.

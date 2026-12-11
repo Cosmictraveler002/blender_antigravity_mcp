@@ -39,9 +39,6 @@ assets/textures_cache/
 .DS_Store
 Thumbs.db
 
-# Local config secrets
-src/blender_mcp/config.py
-
 # Debug artifacts
 debug/
 *.log
