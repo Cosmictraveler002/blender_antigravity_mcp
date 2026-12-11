@@ -1,8 +1,11 @@
 """
-Structural Geometry Analyzer (v4.0.0)
+Structural Geometry Analyzer
 =====================================
-Analyzes 3D meshes (existing objects in the Blender scene or reference meshes)
-using an object-agnostic 7-step structural profiling pipeline:
+Profiles the generated model in the Blender scene (evaluated meshes, so
+modifiers count; all render-visible meshes except studio backdrop objects)
+with an object-agnostic 7-step pipeline. Runs in the Compare stage. If
+Blender can't be reached it raises: there is no stand-in profile made from
+the 2D reference.
 
 1. Z-slice profiling (bpy/bmesh)  -> cross-section curve per slice
 2. Symmetry detection             -> rotational / mirror axis + confidence
@@ -18,6 +21,7 @@ import sys
 import json
 import math
 from typing import Dict, Any, List, Optional, Tuple
+from harness import __version__
 
 import numpy as np
 
@@ -48,37 +52,61 @@ import bmesh
 import json
 import math
 
+BACKDROP_TOKENS = {{"backdrop", "floor", "ground", "wall", "table", "studio", "cyclorama", "sweep"}}
+
+def _is_backdrop(name):
+    # Words of the object name, CamelCase and separators both split:
+    # "StudioFloor", "studio_floor", "Backdrop.001" -> studio/floor/backdrop
+    import re
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", name)
+    return bool(BACKDROP_TOKENS & set(w.lower() for w in words))
+
 def get_mesh_data(target_name):
-    obj = None
+    # Evaluated meshes (modifiers applied) of the model: the named object,
+    # or every render-visible mesh that isn't studio backdrop.
     if target_name:
         obj = bpy.data.objects.get(target_name)
-    if not obj:
-        mesh_objs = [o for o in bpy.data.objects if o.type == 'MESH' and 'Camera' not in o.name and 'Light' not in o.name and 'Wall' not in o.name and 'Table' not in o.name]
-        obj = mesh_objs[0] if mesh_objs else bpy.context.active_object
+        if not obj or obj.type != 'MESH':
+            return {{"error": f"No mesh object named '{{target_name}}'"}}
+        objs = [obj]
+    else:
+        objs = [o for o in bpy.context.scene.objects
+                if o.type == 'MESH' and not o.hide_render and not _is_backdrop(o.name)]
+    if not objs:
+        return {{"error": "No model mesh objects in the scene"}}
 
-    if not obj or obj.type != 'MESH':
-        return {{"error": f"No mesh object found for target '{{target_name}}'"}}
-
-    mw = obj.matrix_world
-    verts_world = [mw @ v.co for v in obj.data.vertices]
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    verts_world, edges, slots, poly_materials, poly_z_centers = [], [], [], [], []
+    for o in objs:
+        eo = o.evaluated_get(depsgraph)
+        me = eo.to_mesh()
+        try:
+            mw = eo.matrix_world
+            base = len(verts_world)
+            verts_world.extend(mw @ v.co for v in me.vertices)
+            edges.extend((verts_world[base + e.vertices[0]], verts_world[base + e.vertices[1]]) for e in me.edges)
+            names = [s.material.name if s.material else "None" for s in o.material_slots] or ["None"]
+            for nm in names:
+                if nm not in slots:
+                    slots.append(nm)
+            for p in me.polygons:
+                nm = names[p.material_index] if p.material_index < len(names) else names[0]
+                poly_materials.append(slots.index(nm))
+                poly_z_centers.append((mw @ p.center).z)
+        finally:
+            eo.to_mesh_clear()
     if not verts_world:
-        return {{"error": "Object has no vertices"}}
+        return {{"error": "Model meshes have no vertices"}}
 
     z_coords = [v.z for v in verts_world]
     x_coords = [v.x for v in verts_world]
     y_coords = [v.y for v in verts_world]
-
     z_min, z_max = min(z_coords), max(z_coords)
     x_min, x_max = min(x_coords), max(x_coords)
     y_min, y_max = min(y_coords), max(y_coords)
     total_h = max(1e-5, z_max - z_min)
+    obj = objs[0] if len(objs) == 1 else type("Combined", (), {{"name": f"{{len(objs)}} objects"}})()
 
-    slots = [s.name for s in obj.material_slots]
-    poly_materials = [p.material_index for p in obj.data.polygons]
-    poly_z_centers = [(mw @ p.center).z for p in obj.data.polygons]
-
-    edges = [(mw @ obj.data.vertices[e.vertices[0]].co, mw @ obj.data.vertices[e.vertices[1]].co) for e in obj.data.edges]
-    
     num_slices = {self.num_slices}
     slices_data = []
 
@@ -164,13 +192,14 @@ def get_mesh_data(target_name):
 raw_data = get_mesh_data({repr(object_name)})
 print("__STRUCTURAL_GEOM_START__" + json.dumps(raw_data) + "__STRUCTURAL_GEOM_END__")
 """
-        from harness.blender.client import send_blender_code
+        from harness.blender.client import send_blender_code, get_stdout, is_error
         res = send_blender_code(blender_script)
-        raw_stdout = res.get("result", {}).get("result", "")
+        if is_error(res):
+            raise RuntimeError(f"Blender unavailable for structural profiling: {res.get('message')}")
+        raw_stdout = get_stdout(res)
 
         if "__STRUCTURAL_GEOM_START__" not in raw_stdout:
             raise RuntimeError(f"Failed to profile mesh in Blender: {raw_stdout or res.get('message', 'No output')}")
-
         json_str = raw_stdout.split("__STRUCTURAL_GEOM_START__")[1].split("__STRUCTURAL_GEOM_END__")[0]
         mesh_profile = json.loads(json_str)
 
@@ -500,5 +529,5 @@ print("__STRUCTURAL_GEOM_START__" + json.dumps(raw_data) + "__STRUCTURAL_GEOM_EN
             for w in report["warnings"]:
                 md.append(f"- {w}")
 
-        md.append("\n---\n*Generated by Blender MCP Structural Geometry Analyzer (v4.0.0)*\n")
+        md.append(f"\n---\n*Generated by Blender MCP Structural Geometry Analyzer (v{__version__})*\n")
         return "\n".join(md)

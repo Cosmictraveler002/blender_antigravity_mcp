@@ -25,7 +25,15 @@ manual_env/
 *token*
 
 # User Projects (CRITICAL: EXCLUDED AS REQUESTED)
-projects/
+projects/*
+!projects/*/project.yaml
+!projects/*/reference/
+!projects/*/scripts/
+!projects/*/outputs/
+!projects/*/outputs/specs/
+projects/*/outputs/renders/
+projects/*/outputs/textures/
+projects/*/outputs/reports/
 
 # Texture Cache & Heavy Local Assets
 assets/textures_cache/
@@ -39,12 +47,12 @@ assets/textures_cache/
 .DS_Store
 Thumbs.db
 
-# Local config secrets
-src/blender_mcp/config.py
-
 # Debug artifacts
 debug/
 *.log
+/outputs/
+scratch/
+.pytest_cache/
 
 # Documentation / History / Local IDE (Keep local)
 .agents/
@@ -53,3 +61,4 @@ docs/
 3D Finnal Chat history/
 *Chat history*
 *Workspace*
+PIPELINE_SOLUTIONS_SPEC.md

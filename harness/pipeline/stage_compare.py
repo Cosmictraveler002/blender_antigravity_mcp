@@ -25,6 +25,7 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
 
     Writes to project.reports_dir:
         - comparison_report.json
+        - structural_geometry_report.json / .md (generated mesh, needs Blender)
         - render_geometry_annotated.png
         - comparison_side_by_side.png
 
@@ -92,21 +93,19 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
     
     component_reports = []
     
-    house_render = os.path.join(project.renders_dir, "render_closeup_house.png")
-    if os.path.exists(house_render):
+    # Dynamically find any closeup component renders
+    closeup_renders = [
+        f for f in os.listdir(project.renders_dir)
+        if f.startswith("render_closeup_") and f.endswith(".png")
+    ]
+    for cref in closeup_renders:
+        comp_name = cref.replace("render_closeup_", "").replace(".png", "").replace("_", " ").title()
+        cref_path = os.path.join(project.renders_dir, cref)
         try:
-            house_report = component_comparator.compare(project.reference_image, house_render, "House")
-            component_reports.append(house_report)
+            creport = component_comparator.compare(project.reference_image, cref_path, comp_name)
+            component_reports.append(creport)
         except Exception as e:
-            print(f"[Compare] Component comparison failed for House: {e}")
-            
-    trees_render = os.path.join(project.renders_dir, "render_closeup_trees.png")
-    if os.path.exists(trees_render):
-        try:
-            trees_report = component_comparator.compare(project.reference_image, trees_render, "Trees")
-            component_reports.append(trees_report)
-        except Exception as e:
-            print(f"[Compare] Component comparison failed for Trees: {e}")
+            print(f"[Compare] Component comparison failed for {comp_name}: {e}")
             
     # Add to recommendations
     for creport in component_reports:
@@ -119,12 +118,19 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
                 "current": None
             })
 
+    # Structural profile of the generated mesh (moved here from Analyze: it
+    # measures the model, so it only makes sense once a model exists).
+    structural = _run_structural_profile(project)
+
     report = {
+        "structural_geometry": structural,
         "rendered_geometry": rend_data,
         "comparison": comp_results,
         "annotated_render_path": annotated_path,
         "side_by_side_path": sbs_path,
         "overall_score": total_score,
+        "convergence_status": comp_results.get("convergence_status", {}),
+        "correction_recommendations": comp_results.get("correction_recommendations", []),
         "recommendations": recommendations,
         "component_fidelity": component_reports,
     }
@@ -139,6 +145,22 @@ def run_comparison(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
     print(f"[Compare] Recommendations: {len(recommendations)} items")
 
     return report
+
+
+def _run_structural_profile(project: ProjectDefinition) -> Dict[str, Any]:
+    from harness.analyzers.structural_geometry_analyzer import StructuralGeometryAnalyzer
+    out_json = os.path.join(project.reports_dir, "structural_geometry_report.json")
+    out_md = os.path.join(project.reports_dir, "structural_geometry_report.md")
+    try:
+        report = StructuralGeometryAnalyzer(num_slices=100).analyze_scene_object(
+            category_hint=project.object_type, output_json_path=out_json, output_md_path=out_md)
+        tier1 = report.get("tier1", {})
+        print(f"[Compare] Structural profile: {tier1.get('dominant_category')} "
+              f"({tier1.get('primitive_segment_count')} segments) -> {out_json}")
+        return {"status": "ok", "report_path": out_json, "tier1": tier1}
+    except Exception as e:
+        print(f"[Compare] Structural mesh profile skipped: {e}")
+        return {"status": "skipped", "reason": str(e)}
 
 
 def _find_latest_render(renders_dir: str) -> Optional[str]:
@@ -156,5 +178,13 @@ def _find_latest_render(renders_dir: str) -> Optional[str]:
 
     if not png_files:
         return None
+
+    # Prioritize front or initial render if present
+    front_candidates = [
+        p for p in png_files
+        if "front" in os.path.basename(p).lower() or "initial" in os.path.basename(p).lower()
+    ]
+    if front_candidates:
+        return max(front_candidates, key=os.path.getmtime)
 
     return max(png_files, key=os.path.getmtime)

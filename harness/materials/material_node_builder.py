@@ -1,148 +1,249 @@
 """
-Blender Material Node Graph Generator
-======================================
-Synthesizes Blender Python (bpy) code to automatically wire complete
-PBR texture node graphs into Principled BSDF materials:
-  - TextureCoordinate (UV) -> Mapping -> ImageTextures
-  - Base Color (sRGB) with optional target color tinting
-  - Roughness (Non-Color)
-  - Normal Map (Non-Color via ShaderNodeNormalMap)
-  - Ambient Occlusion (AO)
-  - Decal / Typography overlay layering
+Blender material builder (Stage 2D)
+===================================
+
+``build_material_script(manifest_path)`` returns bpy code that reads
+``material_manifest.json`` (schema 2) inside Blender and builds one material
+per component:
+
+    Base (flat colour, or tile albedo normalised to the measured colour)
+      -> Decal layers (Mix, factor = decal alpha, one UV map per decal)
+      -> Principled BSDF  (roughness map or value, metallic, normal / bump)
+
+Rules:
+* Values come from the JSON file at run time; nothing from the analysis is
+  pasted into code.
+* Sockets are found by name **and type** (the Mix node has three "A" inputs),
+  Principled inputs through the Stage 0 compat aliases; tested names exist on
+  3.6 LTS, 4.2 LTS and 5.x.
+* Colour images are tagged sRGB, data images (roughness, normal, height) as
+  non-colour data, whatever the colour-space name is called in that build.
+* Meshes without UVs get box projection in object space with the tile's
+  real-world size, and a Bump node from the height map instead of a
+  tangent-space normal map (which needs UVs).
+* Decals need a UV map named as in the manifest (``decal_<component>_<n>``),
+  made by the generator when it places the decal; layers whose UV map is
+  missing are skipped and reported.
+
+Objects are matched to components by the custom property ``component_id``,
+else by name (``lens_barrel``, ``Lens_Barrel.001`` and ``lens barrel`` all
+match ``lens_barrel``). The script prints a JSON summary line prefixed with
+``__MATERIALS__``.
 """
 
-import os
-from typing import Dict, Any, Optional, List, Tuple
+import json
+from typing import Optional
 
+from harness.blender.compat import BLENDER_COMPAT_SNIPPET
 
-def build_pbr_material_nodes(
-    material_name: str,
-    object_name: Optional[str] = None,
-    maps: Optional[Dict[str, str]] = None,
-    target_color_rgb: Optional[Tuple[float, float, float]] = None,
-    roughness: float = 0.5,
-    metallic: float = 0.0,
-    uv_scale: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-    tint_factor: float = 0.0,
-) -> str:
-    """
-    Generates a Python (bpy) script string that wires a full PBR material in Blender.
+APPLIER_CODE = r'''
+import bpy, json, os, re
 
-    Args:
-        material_name: Name of the material in bpy.data.materials.
-        object_name: Optional object to assign this material to.
-        maps: Dict of map types to file paths ('diffuse', 'roughness', 'normal', 'ao').
-        target_color_rgb: sRGB tuple (r, g, b) in [0, 1] for base color or tinting.
-        roughness: Base roughness if no texture map provided.
-        metallic: Metallic value [0, 1].
-        uv_scale: Texture scale factor (x, y, z).
-        tint_factor: 0.0 = pure texture, 1.0 = full tint to target_color_rgb.
+def _mb_norm(name):
+    name = re.sub(r"\.\d{3}$", "", str(name))
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
 
-    Returns:
-        Python code string ready to execute in Blender.
-    """
-    maps = maps or {}
-    diffuse_path = maps.get("diffuse", "").replace("\\", "/")
-    roughness_path = maps.get("roughness", "").replace("\\", "/")
-    normal_path = maps.get("normal", "").replace("\\", "/")
-    ao_path = maps.get("ao", "").replace("\\", "/")
+def _mb_sock(sockets, name, type_=None):
+    found = None
+    for s in sockets:
+        if s.name == name and (type_ is None or s.type == type_):
+            if getattr(s, "enabled", True):
+                return s
+            found = found or s
+    return found
 
-    r, g, b = target_color_rgb if target_color_rgb else (0.8, 0.8, 0.8)
+def _mb_colorspace(img, data):
+    names = ("Non-Color", "Generic Data", "Raw", "Linear") if data else ("sRGB", "sRGB 2.1")
+    for n in names:
+        try:
+            img.colorspace_settings.name = n
+            return n
+        except TypeError:
+            continue
+    return None
 
-    bpy_code = f"""
-import bpy
-import os
+def _mb_image(path, data):
+    img = bpy.data.images.load(path, check_existing=True)
+    _mb_colorspace(img, data)
+    if not data:
+        try:
+            img.alpha_mode = "STRAIGHT"
+        except Exception:
+            pass
+    return img
 
-mat_name = {repr(material_name)}
-mat = bpy.data.materials.get(mat_name)
-if not mat:
-    mat = bpy.data.materials.new(name=mat_name)
+def _mb_tex(nodes, links, path, data, vector, loc, box=False, clip=False):
+    t = nodes.new("ShaderNodeTexImage")
+    t.location = loc
+    t.image = _mb_image(path, data)
+    if box:
+        t.projection = "BOX"
+        t.projection_blend = 0.2
+    if clip:
+        t.extension = "CLIP"
+    links.new(vector, t.inputs["Vector"])
+    return t
 
-mat.use_nodes = True
-nodes = mat.node_tree.nodes
-links = mat.node_tree.links
+def _mb_mix(nodes, links, a, b, fac, loc):
+    m = nodes.new("ShaderNodeMix")
+    m.data_type = "RGBA"
+    m.blend_type = "MIX"
+    m.location = loc
+    links.new(fac, _mb_sock(m.inputs, "Factor", "VALUE"))
+    links.new(a, _mb_sock(m.inputs, "A", "RGBA"))
+    links.new(b, _mb_sock(m.inputs, "B", "RGBA"))
+    return _mb_sock(m.outputs, "Result", "RGBA")
 
-# Clear existing nodes
-nodes.clear()
+def _mb_abs(base_dir, rel):
+    if not rel:
+        return None
+    p = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(base_dir, rel))
+    return p if os.path.isfile(p) else None
 
-# Create Output and Principled BSDF
-output_node = nodes.new(type='ShaderNodeOutputMaterial')
-output_node.location = (600, 0)
+def build_material(cid, spec, base_dir, obj=None):
+    has_uv = bool(obj is not None and getattr(obj.data, "uv_layers", None) and len(obj.data.uv_layers))
+    suffix = "" if has_uv or obj is None else "_box"
+    name = (spec.get("material_name") or cid) + suffix
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    nodes.clear()
+    report = {"material": name, "uv": has_uv, "layers": [], "skipped": []}
 
-bsdf = nodes.new(type='ShaderNodeBsdfPrincipled')
-bsdf.location = (250, 0)
-bsdf.inputs['Metallic'].default_value = {metallic}
-bsdf.inputs['Roughness'].default_value = {roughness}
-links.new(bsdf.outputs['BSDF'], output_node.inputs['Surface'])
+    out = nodes.new("ShaderNodeOutputMaterial"); out.location = (900, 0)
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled"); bsdf.location = (600, 0)
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    lin = list(spec.get("albedo_linear") or [0.5, 0.5, 0.5])[:3]
+    _hc_bsdf_input(bsdf, "Base Color").default_value = (lin[0], lin[1], lin[2], 1.0)
+    _hc_bsdf_input(bsdf, "Roughness").default_value = float(spec.get("roughness", 0.5))
+    _hc_bsdf_input(bsdf, "Metallic").default_value = float(spec.get("metallic", 0.0))
 
-# UV Mapping Setup
-tex_coord = nodes.new(type='ShaderNodeTexCoord')
-tex_coord.location = (-700, 0)
-
-mapping = nodes.new(type='ShaderNodeMapping')
-mapping.location = (-500, 0)
-mapping.inputs['Scale'].default_value = ({uv_scale[0]}, {uv_scale[1]}, {uv_scale[2]})
-links.new(tex_coord.outputs['UV'], mapping.inputs['Vector'])
-
-# 1. Diffuse / Albedo Map
-diffuse_path = {repr(diffuse_path)}
-if diffuse_path and os.path.exists(diffuse_path):
-    img_diff = bpy.data.images.load(diffuse_path, check_existing=True)
-    tex_diff = nodes.new(type='ShaderNodeTexImage')
-    tex_diff.location = (-200, 150)
-    tex_diff.image = img_diff
-    links.new(mapping.outputs['Vector'], tex_diff.inputs['Vector'])
-
-    if {tint_factor} > 0.01:
-        # Tint node
-        tint = nodes.new(type='ShaderNodeMix')
-        tint.data_type = 'RGBA'
-        tint.blend_type = 'MULTIPLY'
-        tint.location = (50, 150)
-        tint.inputs['Factor'].default_value = {tint_factor}
-        tint.inputs[6].default_value = ({r}, {g}, {b}, 1.0)
-        links.new(tex_diff.outputs['Color'], tint.inputs[7])
-        links.new(tint.outputs[2], bsdf.inputs['Base Color'])
+    coord = nodes.new("ShaderNodeTexCoord"); coord.location = (-1100, 0)
+    mapping = nodes.new("ShaderNodeMapping"); mapping.location = (-900, 0)
+    base = spec.get("base") or {}
+    tile_bu = base.get("tile_size_bu") or (spec.get("detail") or {}).get("tile_size_bu")
+    if has_uv:
+        links.new(coord.outputs["UV"], mapping.inputs["Vector"])
+        rep = 1.0
+        if tile_bu and obj is not None:
+            rep = max(1.0, max(obj.dimensions) / float(tile_bu))
+        mapping.inputs["Scale"].default_value = (rep, rep, rep)
     else:
-        links.new(tex_diff.outputs['Color'], bsdf.inputs['Base Color'])
-else:
-    bsdf.inputs['Base Color'].default_value = ({r}, {g}, {b}, 1.0)
+        links.new(coord.outputs["Object"], mapping.inputs["Vector"])
+        s = 1.0 / float(tile_bu) if tile_bu else 1.0
+        mapping.inputs["Scale"].default_value = (s, s, s)
+    vec = mapping.outputs["Vector"]
+    box = not has_uv
 
-# 2. Roughness Map
-rough_path = {repr(roughness_path)}
-if rough_path and os.path.exists(rough_path):
-    img_rough = bpy.data.images.load(rough_path, check_existing=True)
-    img_rough.colorspace_settings.name = 'Non-Color'
-    tex_rough = nodes.new(type='ShaderNodeTexImage')
-    tex_rough.location = (-200, -100)
-    tex_rough.image = img_rough
-    links.new(mapping.outputs['Vector'], tex_rough.inputs['Vector'])
-    links.new(tex_rough.outputs['Color'], bsdf.inputs['Roughness'])
+    colour = None
+    maps = base.get("maps") or {}
+    detail = (spec.get("detail") or {}).get("maps") or {}
+    p = _mb_abs(base_dir, maps.get("albedo"))
+    if p:
+        t = _mb_tex(nodes, links, p, False, vec, (-600, 300), box=box)
+        colour = t.outputs["Color"]
+        report["layers"].append("base_albedo")
+    rough_path = _mb_abs(base_dir, maps.get("roughness")) or _mb_abs(base_dir, detail.get("roughness"))
+    if rough_path:
+        t = _mb_tex(nodes, links, rough_path, True, vec, (-600, 0), box=box)
+        links.new(t.outputs["Color"], _hc_bsdf_input(bsdf, "Roughness"))
+        report["layers"].append("roughness_map")
+    normal_path = _mb_abs(base_dir, maps.get("normal")) or _mb_abs(base_dir, detail.get("normal"))
+    height_path = _mb_abs(base_dir, maps.get("height"))
+    if has_uv and normal_path:
+        t = _mb_tex(nodes, links, normal_path, True, vec, (-600, -300))
+        nm = nodes.new("ShaderNodeNormalMap"); nm.location = (300, -300)
+        nm.space = "TANGENT"
+        try:
+            nm.uv_map = obj.data.uv_layers.active.name
+        except Exception:
+            pass
+        links.new(t.outputs["Color"], nm.inputs["Color"])
+        links.new(nm.outputs["Normal"], _hc_bsdf_input(bsdf, "Normal"))
+        report["layers"].append("normal_map")
+    elif height_path:
+        t = _mb_tex(nodes, links, height_path, True, vec, (-600, -300), box=box)
+        bump = nodes.new("ShaderNodeBump"); bump.location = (300, -300)
+        bump.inputs["Strength"].default_value = 0.3
+        links.new(t.outputs["Color"], bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], _hc_bsdf_input(bsdf, "Normal"))
+        report["layers"].append("bump_from_height")
 
-# 3. Normal Map
-norm_path = {repr(normal_path)}
-if norm_path and os.path.exists(norm_path):
-    img_norm = bpy.data.images.load(norm_path, check_existing=True)
-    img_norm.colorspace_settings.name = 'Non-Color'
-    tex_norm = nodes.new(type='ShaderNodeTexImage')
-    tex_norm.location = (-200, -350)
-    tex_norm.image = img_norm
-    links.new(mapping.outputs['Vector'], tex_norm.inputs['Vector'])
+    y = 600
+    for d in spec.get("decals") or []:
+        path = _mb_abs(base_dir, d.get("image"))
+        uv_name = d.get("uv_map")
+        if not path:
+            report["skipped"].append({"decal": d.get("id"), "reason": "image missing"}); continue
+        if obj is None or not has_uv or obj.data.uv_layers.get(uv_name) is None:
+            report["skipped"].append({"decal": d.get("id"), "reason": f"no UV map '{uv_name}'"}); continue
+        uv = nodes.new("ShaderNodeUVMap"); uv.location = (-900, y)
+        uv.uv_map = uv_name
+        t = _mb_tex(nodes, links, path, False, uv.outputs["UV"], (-600, y), clip=True)
+        if colour is None:
+            rgb = nodes.new("ShaderNodeRGB"); rgb.location = (-600, y + 200)
+            rgb.outputs[0].default_value = (lin[0], lin[1], lin[2], 1.0)
+            colour = rgb.outputs[0]
+        colour = _mb_mix(nodes, links, colour, t.outputs["Color"], t.outputs["Alpha"], (200, y))
+        report["layers"].append(f"decal:{d.get('id')}")
+        y += 300
+    if colour is not None:
+        links.new(colour, _hc_bsdf_input(bsdf, "Base Color"))
+    return mat, report
 
-    norm_map = nodes.new(type='ShaderNodeNormalMap')
-    norm_map.location = (50, -350)
-    norm_map.inputs['Strength'].default_value = 1.0
-    links.new(tex_norm.outputs['Color'], norm_map.inputs['Color'])
-    links.new(norm_map.outputs['Normal'], bsdf.inputs['Normal'])
+def _mb_component_for(obj, comps):
+    cid = obj.get("component_id") if hasattr(obj, "get") else None
+    if cid in comps:
+        return cid
+    n = _mb_norm(obj.name)
+    if n in comps:
+        return n
+    best = None
+    for c in comps:
+        if n.startswith(c + "_") or n.endswith("_" + c) or ("_" + c + "_") in ("_" + n + "_"):
+            if best is None or len(c) > len(best):
+                best = c
+    return best
 
-# Assign material to object if specified
-obj_name = {repr(object_name)}
-if obj_name:
-    obj = bpy.data.objects.get(obj_name)
-    if obj:
-        if not obj.data.materials:
-            obj.data.materials.append(mat)
-        else:
+def apply_material_manifest(manifest_path, objects=None, build_unassigned=True):
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
+    comps = manifest.get("components") or {}
+    base_dir = os.path.dirname(os.path.abspath(manifest_path))
+    summary = {"assigned": {}, "unmatched_objects": [], "materials": {}}
+    used = set()
+    for obj in (objects or list(bpy.data.objects)):
+        if obj.type != "MESH":
+            continue
+        cid = _mb_component_for(obj, comps)
+        if cid is None:
+            summary["unmatched_objects"].append(obj.name); continue
+        mat, rep = build_material(cid, comps[cid], base_dir, obj)
+        if obj.data.materials:
             obj.data.materials[0] = mat
-"""
-    return bpy_code
+        else:
+            obj.data.materials.append(mat)
+        summary["assigned"][obj.name] = mat.name
+        summary["materials"][mat.name] = rep
+        used.add(cid)
+    if build_unassigned:
+        for cid, spec in comps.items():
+            if cid not in used:
+                mat, rep = build_material(cid, spec, base_dir, None)
+                summary["materials"].setdefault(mat.name, rep)
+    print("__MATERIALS__" + json.dumps(summary))
+    return summary
+'''
+
+
+def build_material_script(manifest_path: Optional[str] = None, apply: bool = True) -> str:
+    """
+    bpy code that defines ``build_material`` / ``apply_material_manifest`` and,
+    when ``apply`` is set, applies the manifest (path given here, or from the
+    ``HARNESS_MATERIAL_MANIFEST`` environment variable inside Blender).
+    """
+    code = BLENDER_COMPAT_SNIPPET + APPLIER_CODE
+    if apply:
+        path_expr = json.dumps(manifest_path) if manifest_path else 'os.environ["HARNESS_MATERIAL_MANIFEST"]'
+        code += f"\napply_material_manifest({path_expr})\n"
+    return code

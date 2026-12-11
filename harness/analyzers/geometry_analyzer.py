@@ -1,39 +1,43 @@
 """
-Generalized Image Geometry Analyzer (v4.0.0)
-==============================================
-Object-agnostic 2D computer vision analyzer for 3D reconstruction.
-Extracts:
-  - Alpha-aware or background-subtracted foreground segmentation
-  - Precise bounding boxes, aspect ratios, center of mass, and fullness
-  - 100-level radial/cross-sectional profile mesh from base to apex
-  - 6th-degree silhouette polynomial contours & edge curvature
-  - Multi-tier or semantic component decomposition
-  - Measurement annotation overlays
+Image Geometry Analyzer
+=======================
+Measures the object in a reference image (or a render) for 3D reconstruction:
+  - Foreground from the shared matting step (harness.segmentation.matting),
+    or from an alpha supplied by the caller
+  - Bounding box, aspect ratio, centre of mass, fullness
+  - Silhouette profile from harness.geometry.profile (the same definition
+    the render comparison uses)
+  - Silhouette polynomials and edge curvature
+  - Components as pixel masks refined from the vision analysis boxes
+    (harness.segmentation.components); a component without a box is kept
+    with ``localized: false`` instead of being given an invented band
+  - An annotated measurement image
 
-Completely resolution-independent with zero hardcoded object dimensions or labels.
+Geometry design doc schema version 5.
 """
 
 import os
+import re
 import sys
 import json
 import cv2
 import numpy as np
-from typing import Dict, Any, Tuple, List, Optional
-from scipy.interpolate import UnivariateSpline
+from typing import Dict, Any, Tuple, List, Optional, Union
+
+from harness.geometry.profile import DEFAULT_LEVELS, radial_profile, silhouette_rows, to_alpha
+
+GEOMETRY_DOC_SCHEMA_VERSION = 5
 
 
 class GeometryAnalyzer:
-    """
-    Object-agnostic 2D geometry extractor for automated 3D modeling.
-    Works with any object category, aspect ratio, and image dimensions.
-    """
+    """Object-agnostic 2D geometry extractor for automated 3D modeling."""
 
-    def __init__(self, image_path: str):
+    def __init__(self, image_path: str, alpha: Optional[Union[str, np.ndarray]] = None,
+                 matting_backend: Optional[str] = None):
         self.image_path = os.path.abspath(image_path)
         if not os.path.exists(self.image_path):
             raise FileNotFoundError(f"Image not found: {self.image_path}")
 
-        # Load with alpha channel if present
         self.img_raw = cv2.imread(self.image_path, cv2.IMREAD_UNCHANGED)
         if self.img_raw is None:
             raise ValueError(f"Failed to read image at {self.image_path}")
@@ -46,107 +50,58 @@ class GeometryAnalyzer:
             self.has_alpha = False
             self.alpha = None
             self.img_bgr = self.img_raw if len(self.img_raw.shape) == 3 else cv2.cvtColor(self.img_raw, cv2.COLOR_GRAY2BGR)
+        if self.img_bgr.dtype != np.uint8:
+            self.img_bgr = (self.img_bgr / 257).astype(np.uint8)
 
         self.img_rgb = cv2.cvtColor(self.img_bgr, cv2.COLOR_BGR2RGB)
         self.h, self.w = self.img_rgb.shape[:2]
 
+        self._alpha_override = alpha
+        self.matting_backend = matting_backend
+        self.matting_info: Dict[str, Any] = {}
+        self.soft_alpha: Optional[np.ndarray] = None
+        self.component_mask_doc: Dict[str, Any] = {}
+
     def segment_foreground(self) -> np.ndarray:
         """
-        Extracts clean foreground binary mask:
-        1. Uses alpha channel if valid alpha transparency is detected.
-        2. Falls back to corner-sampled background subtraction & Otsu thresholding.
-        3. Applies morphological filtering to ensure solid object silhouette.
+        Binary foreground mask (uint8 0/255). Uses, in order: an alpha passed
+        to the constructor, then the matting step (which itself prefers the
+        image's own alpha). Also keeps the soft alpha in ``self.soft_alpha``.
         """
-        # 1. Alpha channel check
-        if self.has_alpha and self.alpha is not None:
-            if np.any(self.alpha < 240) and np.any(self.alpha > 20):
-                _, mask = cv2.threshold(self.alpha, 127, 255, cv2.THRESH_BINARY)
-                # Fill small holes
-                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-                return mask
-
-        # 2. Studio / Uniform Background Subtraction
-        corners = [
-            self.img_rgb[:15, :15],
-            self.img_rgb[:15, -15:],
-            self.img_rgb[-15:, :15],
-            self.img_rgb[-15:, -15:]
-        ]
-        corner_means = [np.mean(c.reshape(-1, 3), axis=0) for c in corners]
-        corner_stds = [np.std(c.reshape(-1, 3), axis=0) for c in corners]
-
-        avg_bg_color = np.mean(corner_means, axis=0)
-        max_corner_std = np.max(corner_stds)
-
-        if max_corner_std < 35.0:
-            # Uniform background detected
-            diff = np.linalg.norm(self.img_rgb.astype(np.float32) - avg_bg_color, axis=2)
-            norm_diff = cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-            _, mask = cv2.threshold(norm_diff, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        if self._alpha_override is not None:
+            from harness.segmentation.matting import load_alpha
+            a = load_alpha(self._alpha_override) if isinstance(self._alpha_override, str) else to_alpha(self._alpha_override)
+            if a.shape != (self.h, self.w):
+                raise ValueError(f"Alpha size {a.shape[::-1]} does not match image size {(self.w, self.h)}")
+            self.soft_alpha = a
+            self.matting_info = {"backend": "supplied", "confidence": None}
         else:
-            # Non-uniform background: GrabCut initialization
-            mask_gc = np.zeros((self.h, self.w), dtype=np.uint8)
-            rect = (int(self.w * 0.05), int(self.h * 0.05), int(self.w * 0.90), int(self.h * 0.90))
-            bgd_model = np.zeros((1, 65), np.float64)
-            fgd_model = np.zeros((1, 65), np.float64)
-            try:
-                cv2.grabCut(self.img_bgr, mask_gc, rect, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_RECT)
-                mask = np.where((mask_gc == 2) | (mask_gc == 0), 0, 255).astype(np.uint8)
-            except Exception:
-                gray = cv2.cvtColor(self.img_bgr, cv2.COLOR_BGR2GRAY)
-                _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-
-        # Morphological cleanup
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-
-        # Keep significant contours (area > 0.5% of image)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        clean_mask = np.zeros_like(mask)
-        min_area = (self.w * self.h) * 0.005
-        for cnt in contours:
-            if cv2.contourArea(cnt) > min_area:
-                cv2.drawContours(clean_mask, [cnt], -1, 255, -1)
-
-        return clean_mask if np.any(clean_mask > 0) else mask
+            from harness.segmentation.matting import matte
+            res = matte(self.img_raw, backend=self.matting_backend)
+            self.soft_alpha = res.alpha
+            self.matting_info = res.to_dict()
+        return ((self.soft_alpha >= 0.5) * 255).astype(np.uint8)
 
     def extract_bounds_and_center(self, fg_mask: np.ndarray) -> Tuple[int, int, int, int, float, float]:
-        """Calculates bounding box [x, y, w, h] and centroid (cx, cy)."""
+        """Bounding box [x, y, w, h] (inclusive pixel extent) and centroid (cx, cy)."""
         y_indices, x_indices = np.where(fg_mask > 0)
         if len(y_indices) == 0:
             return 0, 0, self.w, self.h, self.w / 2.0, self.h / 2.0
+        x_min, x_max = int(x_indices.min()), int(x_indices.max())
+        y_min, y_max = int(y_indices.min()), int(y_indices.max())
+        return (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1,
+                float(np.mean(x_indices)), float(np.mean(y_indices)))
 
-        x_min = int(x_indices.min())
-        x_max = int(x_indices.max())
-        y_min = int(y_indices.min())
-        y_max = int(y_indices.max())
-
-        w_box = max(1, x_max - x_min)
-        h_box = max(1, y_max - y_min)
-        cx = float(np.mean(x_indices))
-        cy = float(np.mean(y_indices))
-
-        return x_min, y_min, w_box, h_box, cx, cy
-
-    def extract_silhouette_profile(self, fg_mask: np.ndarray, y_top: int, y_bot: int, cx: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Samples left and right edge coordinates along every pixel row."""
-        y_coords = np.arange(y_top, y_bot + 1)
-        left_edges = []
-        right_edges = []
-
-        for y in y_coords:
-            row = fg_mask[y, :]
-            xs = np.where(row > 0)[0]
-            if len(xs) > 0:
-                left_edges.append(xs[0])
-                right_edges.append(xs[-1])
-            else:
-                left_edges.append(cx)
-                right_edges.append(cx)
-
-        return y_coords, np.array(left_edges, dtype=np.float32), np.array(right_edges, dtype=np.float32)
+    def extract_silhouette_profile(self, fg_mask: np.ndarray, y_top: int = 0, y_bot: int = 0,
+                                   cx: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Sub-pixel left/right edges for every object row (empty rows take the centre)."""
+        alpha = self.soft_alpha if self.soft_alpha is not None and self.soft_alpha.shape == fg_mask.shape else fg_mask
+        rows = silhouette_rows(alpha)
+        left, right = rows["left"].copy(), rows["right"].copy()
+        centre = cx if cx is not None else (np.nanmean((left + right) / 2.0) if left.size else 0.0)
+        left[np.isnan(left)] = centre
+        right[np.isnan(right)] = centre
+        return rows["y"], left.astype(np.float32), right.astype(np.float32)
 
     def fit_silhouette_polynomials(self, y_coords: np.ndarray, left_edges: np.ndarray, right_edges: np.ndarray, degree: int = 6) -> Dict[str, Any]:
         """Fits polynomials to silhouette edges for procedural contour synthesis."""
@@ -177,192 +132,331 @@ class GeometryAnalyzer:
             "max_right_curvature": round(float(np.max(curv_right)), 5)
         }
 
-    def generate_radial_profile_mesh(self, y_coords: np.ndarray, left_edges: np.ndarray, right_edges: np.ndarray, max_diameter_px: float, num_levels: int = 100) -> List[Dict[str, Any]]:
-        """
-        Generates dense cross-sectional profiles across the vertical span.
-        rel_z: 0.000 (base/ground) to 1.000 (top apex).
-        """
-        profile_mesh = []
-        total_rows = len(y_coords)
-        if total_rows == 0:
-            return profile_mesh
+    def generate_radial_profile_mesh(self, fg_mask: np.ndarray, num_levels: int = DEFAULT_LEVELS) -> List[Dict[str, Any]]:
+        """Shared silhouette profile (harness.geometry.profile.radial_profile)."""
+        alpha = self.soft_alpha if self.soft_alpha is not None and self.soft_alpha.shape == fg_mask.shape else fg_mask
+        return radial_profile(alpha, num_levels=num_levels)
 
-        max_radius = max(1.0, max_diameter_px / 2.0)
+    _CATEGORY_MAP = {
+        "rim": ("collar", "lathe_profile"), "chime": ("collar", "lathe_profile"),
+        "collar": ("collar", "lathe_profile"), "neck": ("collar", "lathe_profile"),
+        "cap": ("closure", "cylinder"), "closure": ("closure", "cylinder"), "lid": ("closure", "cylinder"),
+        "body": ("substrate", "cylinder"), "substrate": ("substrate", "cylinder"),
+        "base": ("structural_base", "concave_lathe"), "foot": ("structural_base", "concave_lathe"),
+        "dome": ("structural_base", "concave_lathe"),
+        "handle": ("attachment", "torus"), "label": ("decal_layer", "cylinder"),
+        "lens": ("optics", "cylinder"), "barrel": ("optics", "cylinder"), "glass": ("optics", "cylinder"),
+        "grip": ("ergonomic_grip", "box"), "screen": ("display", "plane"), "display": ("display", "plane"),
+    }
 
-        for i in range(num_levels):
-            rel_z = round(i / float(num_levels - 1), 3)
-            # Row index inverted: rel_z 0.0 is at y_bot (bottom row), rel_z 1.0 is at y_top (top row)
-            row_idx = int(np.clip((1.0 - rel_z) * (total_rows - 1), 0, total_rows - 1))
+    @staticmethod
+    def _tokens(*texts: str) -> List[str]:
+        out: List[str] = []
+        for t in texts:
+            out.extend(x for x in re.split(r"[^a-z0-9]+", str(t).lower()) if x)
+        return out
 
-            y_pixel = int(y_coords[row_idx])
-            lx = float(left_edges[row_idx])
-            rx = float(right_edges[row_idx])
-            width_px = max(0.0, rx - lx)
-            radius = width_px / 2.0
-            cx_row = (lx + rx) / 2.0
-            radius_ratio = round(float(radius / max_radius), 4)
-
-            profile_mesh.append({
-                "level_index": i,
-                "rel_z": rel_z,
-                "pixel_y": y_pixel,
-                "left_x": round(lx, 1),
-                "right_x": round(rx, 1),
-                "center_x": round(cx_row, 1),
-                "width_px": round(width_px, 1),
-                "radius_px": round(radius, 1),
-                "radius_ratio": radius_ratio,
-                "radius_ratio_to_max": radius_ratio
-            })
-
-        return profile_mesh
-
-    def decompose_components(self, fg_mask: np.ndarray, bbox: Tuple[int, int, int, int], cx: float, gemini_spec_path: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Object-agnostic component decomposition:
-        If gemini_vision_analysis.json is available, matches semantic components to spatial bounding boxes.
-        Otherwise, establishes structural vertical tiers (base, mid, upper, top).
-        """
-        bx, by, bw, bh = bbox
-        components = {}
-
-        # Check for Gemini components
-        gemini_comps = []
+    def _load_vision_components(self, gemini_spec_path: Optional[str]) -> Tuple[List[Dict[str, Any]], str]:
         if gemini_spec_path and os.path.exists(gemini_spec_path):
             try:
                 with open(gemini_spec_path, "r", encoding="utf-8") as f:
                     gdata = json.load(f)
-                    gemini_comps = gdata.get("components", [])
-            except Exception:
-                gemini_comps = []
+                comps = gdata.get("components", [])
+                if comps:
+                    return comps, gdata.get("decomposition_mode", "unknown")
+            except (OSError, json.JSONDecodeError):
+                pass
+        from harness.analyzers.gemini_analyzer import GeminiVisionAnalyzer
+        fb = GeminiVisionAnalyzer(api_key="")._generate_fallback_analysis(self.image_path)
+        return fb.get("components", []), "classical_cv_fallback"
 
-        if gemini_comps:
-            num_c = len(gemini_comps)
-            for idx, c in enumerate(gemini_comps):
-                cid = c.get("component_id", f"comp_{idx}")
-                # Allocate proportional vertical strata based on sequence or category
-                rel_top = idx / float(num_c)
-                rel_bot = (idx + 1) / float(num_c)
-                py1 = int(by + rel_top * bh)
-                py2 = int(by + rel_bot * bh)
-                ph = max(10, py2 - py1)
+    def decompose_components(self, fg_mask: np.ndarray, bbox: Tuple[int, int, int, int], cx: float,
+                             gemini_spec_path: Optional[str] = None,
+                             masks_output_dir: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Components as pixel masks from the vision analysis boxes. Pixel
+        bounds, elevation range and dimensions come from each mask.
+        """
+        from harness.segmentation.components import build_component_masks
 
-                components[cid] = {
-                    "display_name": c.get("display_name", cid),
-                    "category": c.get("category", "generic"),
-                    "pixel_bbox": [bx, py1, bw, ph],
-                    "pixel_y_top": py1,
-                    "pixel_y_bottom": py2,
-                    "height_px": ph,
-                    "height_ratio_to_total": round(float(ph / max(1, bh)), 3),
-                    "center_x_px": round(cx, 1),
-                    "center_y_px": round(py1 + ph / 2.0, 1),
-                    "color_hex": c.get("color_hex", "#808080"),
-                    "estimated_roughness": c.get("estimated_roughness", 0.5),
-                    "pbr_material_keywords": c.get("pbr_material_keywords", [])
-                }
-        else:
-            # Default structural tiers
-            tiers = [
-                ("base_structure", 0.00, 0.30, "Base foundation or lower body"),
-                ("mid_body", 0.30, 0.70, "Main central structure"),
-                ("upper_structure", 0.70, 0.90, "Upper transition or shoulder"),
-                ("top_apex", 0.90, 1.00, "Apex, cap, or crown element")
-            ]
-            for tid, z_start, z_end, desc in tiers:
-                py1 = int(by + (1.0 - z_end) * bh)
-                py2 = int(by + (1.0 - z_start) * bh)
-                ph = max(10, py2 - py1)
+        bx, by, bw, bh = bbox
+        bu_scale = 2.0 / max(1.0, float(bw))  # object width normalised to 2.0 BU
+        vision_comps, source = self._load_vision_components(gemini_spec_path)
+        alpha = self.soft_alpha if self.soft_alpha is not None else fg_mask.astype(np.float32) / 255.0
+        mdoc = build_component_masks(self.img_bgr, alpha, vision_comps, output_dir=masks_output_dir)
+        self.component_mask_doc = {k: v for k, v in mdoc.items() if not k.startswith("_")}
+        self.component_mask_doc["vision_source"] = source
+        entries = {e["component_id"]: e for e in mdoc["components"]}
 
-                components[tid] = {
-                    "display_name": tid.replace("_", " ").title(),
-                    "category": "structural_tier",
-                    "pixel_bbox": [bx, py1, bw, ph],
-                    "pixel_y_top": py1,
-                    "pixel_y_bottom": py2,
-                    "height_px": ph,
-                    "height_ratio_to_total": round(float(ph / max(1, bh)), 3),
-                    "center_x_px": round(cx, 1),
-                    "center_y_px": round(py1 + ph / 2.0, 1),
-                    "description": desc
-                }
+        components: Dict[str, Any] = {}
+        for c_meta in vision_comps:
+            cid = str(c_meta.get("component_id"))
+            e = entries.get(cid, {})
+            box = e.get("mask_bbox_xywh")
+            localized = bool(box)
+            if localized:
+                x0, y_top_px, w_px, h_px = box
+            else:
+                x0, y_top_px, w_px, h_px = bx, by, bw, bh
+            y_bot_px = y_top_px + h_px
+            z_bot = round(float((by + bh - y_bot_px) / float(max(1, bh))), 3)
+            z_top = round(float((by + bh - y_top_px) / float(max(1, bh))), 3)
 
+            tokens = self._tokens(cid, c_meta.get("semantic_role", ""), c_meta.get("category", ""))
+            matched_cat, matched_prim = "enclosure", "cylinder"
+            for key, (cat, prim) in self._CATEGORY_MAP.items():
+                if key in tokens:
+                    matched_cat, matched_prim = cat, prim
+                    break
+
+            centroid = e.get("centroid_xy") or [cx, y_top_px + h_px / 2.0]
+            color_hex = c_meta.get("color_hex", "#A0A0A0")
+            roughness = float(c_meta.get("estimated_roughness", 0.50))
+            metallic = float(c_meta.get("estimated_metallic", 0.0))
+            components[cid] = {
+                "display_name": c_meta.get("display_name", cid.replace("_", " ").title()),
+                "category": c_meta.get("category") or matched_cat,
+                "matched_category": matched_cat,
+                "semantic_role": c_meta.get("semantic_role", cid),
+                "localized": localized,
+                "mask": e.get("mask"),
+                "area_px": e.get("area_px", 0),
+                "area_fraction_of_object": e.get("area_fraction_of_object", 0.0),
+                "elevation_z_range": [z_bot, z_top],
+                "snapped_pixel_y_bounds": [int(y_top_px), int(y_bot_px)],
+                "snapping_confidence": 1.0 if localized else 0.0,
+                "dimensions_bu": {
+                    "width": round(float(w_px * bu_scale), 3),
+                    "depth": round(float(w_px * bu_scale), 3),
+                    "height": round(float(h_px * bu_scale), 3),
+                },
+                "geometry_primitive": matched_prim,
+                "pixel_bbox": [int(x0), int(y_top_px), int(w_px), int(h_px)],
+                "pixel_y_top": int(y_top_px),
+                "pixel_y_bottom": int(y_bot_px),
+                "height_px": int(h_px),
+                "height_ratio_to_total": round(float(h_px / float(max(1, bh))), 3),
+                "center_x_px": round(float(centroid[0]), 1),
+                "center_y_px": round(float(centroid[1]), 1),
+                "pbr_material": {
+                    "material_id": f"mat_{cid}",
+                    "base_color_hex": color_hex,
+                    "metallic": metallic,
+                    "roughness": roughness,
+                    "texture_maps": {},
+                },
+                "color_hex": color_hex,
+                "estimated_roughness": roughness,
+                "estimated_metallic": metallic,
+                "metallic_confidence": c_meta.get("metallic_confidence", "low"),
+                "roughness_confidence": c_meta.get("roughness_confidence", "low"),
+                "pbr_material_keywords": c_meta.get("pbr_material_keywords", [matched_cat]),
+            }
         return components
 
     def generate_annotated_image(self, doc: Dict[str, Any], output_path: str):
-        """Draws visual measurements, bounding boxes, centerline, and profile samples."""
-        vis = self.img_bgr.copy()
+        """
+        Draws high-fidelity optical inspection & modular component decomposition diagram.
+        Expands canvas with dedicated padding margins to ensure all text banners,
+        metric callouts, leader lines, and component cards are 100% visible with zero cropping.
+        Scales UI elements with ui_scale so that diagrams remain resolution-invariant across all render sizes.
+        """
         dims = doc["overall_dimensions"]
         bx, by, bw, bh = dims["bbox_pixels"]
-        cx = int(dims["center_x_px"])
+        cx = dims["center_x_px"]
+
+        # Scale UI annotations relative to object height (normalized to baseline bh=270px)
+        ui_scale = max(0.8, bh / 270.0)
+
+        pad_left = int(60 * ui_scale)
+        pad_right = int(280 * ui_scale)
+        pad_top = int(65 * ui_scale)
+        pad_bottom = int(50 * ui_scale)
+        W = self.w + pad_left + pad_right
+        H = self.h + pad_top + pad_bottom
+
+        # Create dark slate canvas and place source reference
+        vis = np.full((H, W, 3), (26, 24, 24), dtype=np.uint8)
+        vis[pad_top:pad_top + self.h, pad_left:pad_left + self.w] = self.img_bgr
+        cv2.rectangle(vis, (pad_left, pad_top), (pad_left + self.w, pad_top + self.h), (50, 50, 55), 1)
+
+        bx_c = bx + pad_left
+        by_c = by + pad_top
+        cx_c = int(cx + pad_left)
+
+        thick_2 = max(1, int(round(2 * ui_scale)))
+        thick_1 = max(1, int(round(1 * ui_scale)))
 
         # 1. Bounding box & Centerline
-        cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
-        cv2.line(vis, (cx, max(0, by - 15)), (cx, min(self.h - 1, by + bh + 15)), (255, 255, 0), 1, cv2.LINE_AA)
+        cv2.rectangle(vis, (bx_c, by_c), (bx_c + bw, by_c + bh), (0, 255, 0), thick_2)
+        cv2.line(vis, (cx_c, by_c - int(12 * ui_scale)), (cx_c, by_c + bh + int(12 * ui_scale)), (255, 255, 0), thick_1, cv2.LINE_AA)
 
         # 2. Radial profile mesh sample points
+        pt_r = max(2, int(round(2.5 * ui_scale)))
         for m in doc.get("radial_profile_mesh", [])[::5]:
-            py = int(m["pixel_y"])
-            lx = int(m["left_x"])
-            rx = int(m["right_x"])
-            cv2.circle(vis, (lx, py), 2, (0, 255, 255), -1)
-            cv2.circle(vis, (rx, py), 2, (0, 255, 255), -1)
+            if m.get("left_x") is None or m.get("right_x") is None:
+                continue
+            py = int(m["pixel_y"]) + pad_top
+            lx = int(m["left_x"]) + pad_left
+            rx = int(m["right_x"]) + pad_left
+            cv2.circle(vis, (lx, py), pt_r, (0, 255, 255), -1)
+            cv2.circle(vis, (rx, py), pt_r, (0, 255, 255), -1)
 
-        # 3. Component strata lines
-        colors = [(255, 0, 0), (0, 200, 255), (255, 0, 255), (0, 255, 0), (255, 120, 0)]
-        for idx, (cid, comp) in enumerate(doc.get("components", {}).items()):
+        # 3. Top Banner (Uncropped inside padded area)
+        ar = dims["aspect_ratio_height_to_width"]
+        f_banner = 0.52 * ui_scale
+        f_sub = 0.40 * ui_scale
+        cv2.putText(vis, f"Dim: {bw}x{bh}px | Aspect: {ar:.2f}:1 | Edge-Snapped Seams",
+                    (int(20 * ui_scale), int(28 * ui_scale)), cv2.FONT_HERSHEY_SIMPLEX, f_banner, (0, 255, 180), thick_2, cv2.LINE_AA)
+        num_comps = len(doc.get("components", {}))
+        fullness = dims.get("silhouette_fullness_ratio", 0.90) * 100
+        cv2.putText(vis, f"{num_comps} Modular Components Detected | Silhouette Fullness: {fullness:.1f}%",
+                    (int(20 * ui_scale), int(48 * ui_scale)), cv2.FONT_HERSHEY_SIMPLEX, f_sub, (180, 180, 180), thick_1, cv2.LINE_AA)
+
+        # 4. Component strata lines, brackets, leader lines, and annotation cards
+        colors = [
+            (255, 180, 0),   # Sky blue / cyan
+            (50, 230, 80),   # Vibrant green
+            (0, 140, 255),   # Coral / Orange
+            (255, 0, 255),   # Magenta
+            (0, 220, 255)    # Yellow
+        ]
+
+        comps_list = list(doc.get("components", {}).items())
+        
+        # Calculate non-overlapping card Y positions in the right margin
+        card_ys = []
+        for idx, (cid, comp) in enumerate(comps_list):
+            bounds = comp.get("snapped_pixel_y_bounds", [comp.get("pixel_y_top", by), comp.get("pixel_y_bottom", by + bh)])
+            mid_y = (bounds[0] + bounds[1]) // 2 + pad_top
+            card_ys.append(mid_y)
+
+        # Enforce minimum vertical separation
+        card_sep = int(55 * ui_scale)
+        for i in range(1, len(card_ys)):
+            if card_ys[i] - card_ys[i - 1] < card_sep:
+                card_ys[i] = card_ys[i - 1] + card_sep
+
+        card_x = bx_c + bw + int(38 * ui_scale)
+
+        f_card_title = 0.40 * ui_scale
+        f_card_sub = 0.34 * ui_scale
+        f_card_det = 0.32 * ui_scale
+        f_card_swatch = 0.30 * ui_scale
+
+        for idx, (cid, comp) in enumerate(comps_list):
             color = colors[idx % len(colors)]
-            y_top = comp.get("pixel_y_top", by)
-            y_bot = comp.get("pixel_y_bottom", by + bh)
-            cv2.line(vis, (max(0, bx - 20), y_top), (min(self.w - 1, bx + bw + 20), y_top), color, 1, cv2.LINE_AA)
-            cv2.putText(vis, f"{comp.get('display_name', cid)}", (min(self.w - 180, bx + bw + 5), (y_top + y_bot) // 2),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.40, color, 1, cv2.LINE_AA)
+            bounds = comp.get("snapped_pixel_y_bounds", [comp.get("pixel_y_top", by), comp.get("pixel_y_bottom", by + bh)])
+            y_top_orig, y_bot_orig = bounds[0], bounds[1]
+            y1_c = y_top_orig + pad_top
+            y2_c = y_bot_orig + pad_top
+            conf = comp.get("snapping_confidence", 1.0)
+            h_px = max(1, y_bot_orig - y_top_orig)
+            h_pct = (h_px / float(max(1, bh))) * 100.0
 
-        # Text banner
-        cv2.putText(vis, f"Dim: {bw}x{bh}px | Aspect: {dims['aspect_ratio_height_to_width']:.2f}",
-                    (bx, max(20, by - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 0), 1, cv2.LINE_AA)
+            # Horizontal seam lines across can
+            seam_th = thick_2 if conf >= 0.7 else thick_1
+            cv2.line(vis, (bx_c - int(15 * ui_scale), y1_c), (bx_c + bw + int(15 * ui_scale), y1_c), color, seam_th, cv2.LINE_AA)
+            cv2.line(vis, (bx_c - int(15 * ui_scale), y2_c), (bx_c + bw + int(15 * ui_scale), y2_c), color, seam_th, cv2.LINE_AA)
+
+            # Vertical bracket on right edge of silhouette
+            br_x = bx_c + bw + int(8 * ui_scale)
+            cv2.line(vis, (br_x, y1_c), (br_x, y2_c), color, thick_2, cv2.LINE_AA)
+            cv2.line(vis, (br_x - int(4 * ui_scale), y1_c), (br_x + int(4 * ui_scale), y1_c), color, thick_2, cv2.LINE_AA)
+            cv2.line(vis, (br_x - int(4 * ui_scale), y2_c), (br_x + int(4 * ui_scale), y2_c), color, thick_2, cv2.LINE_AA)
+
+            # Leader line to annotation card
+            card_y = card_ys[idx]
+            mid_can_y = (y1_c + y2_c) // 2
+            cv2.line(vis, (br_x + int(4 * ui_scale), mid_can_y), (card_x - int(8 * ui_scale), card_y), color, thick_1, cv2.LINE_AA)
+            cv2.circle(vis, (card_x - int(8 * ui_scale), card_y), max(2, int(3 * ui_scale)), color, -1)
+
+            # Annotation Card in right margin
+            dname = comp.get("display_name", cid.replace("_", " ").title())
+            cat = comp.get("category", "substrate")
+            prim = comp.get("geometry_primitive", "cylinder")
+            cv2.putText(vis, f"[{dname}] (C={conf:.2f})", (card_x, card_y - int(12 * ui_scale)),
+                        cv2.FONT_HERSHEY_SIMPLEX, f_card_title, color, thick_1, cv2.LINE_AA)
+            cv2.putText(vis, f"{cat} | {prim}", (card_x, card_y + int(2 * ui_scale)),
+                        cv2.FONT_HERSHEY_SIMPLEX, f_card_sub, (220, 220, 220), thick_1, cv2.LINE_AA)
+            cv2.putText(vis, f"y: [{y_top_orig}, {y_bot_orig}]px ({h_px}px, {h_pct:.1f}%)", (card_x, card_y + int(15 * ui_scale)),
+                        cv2.FONT_HERSHEY_SIMPLEX, f_card_det, (160, 160, 160), thick_1, cv2.LINE_AA)
+
+            # Color swatch & material properties
+            hex_col = comp.get("color_hex", "#808080")
+            met = comp.get("estimated_metallic", 0.0)
+            rough = comp.get("estimated_roughness", 0.5)
+            clean_hex = hex_col.lstrip("#")
+            if len(clean_hex) == 6:
+                try:
+                    sw_rgb = tuple(int(clean_hex[i:i + 2], 16) for i in (0, 2, 4))
+                    sw_bgr = (sw_rgb[2], sw_rgb[1], sw_rgb[0])
+                except Exception:
+                    sw_bgr = (128, 128, 128)
+            else:
+                sw_bgr = (128, 128, 128)
+
+            sw_sz = int(10 * ui_scale)
+            cv2.rectangle(vis, (card_x, card_y + int(20 * ui_scale)), (card_x + sw_sz, card_y + int(20 * ui_scale) + sw_sz), sw_bgr, -1)
+            cv2.rectangle(vis, (card_x, card_y + int(20 * ui_scale)), (card_x + sw_sz, card_y + int(20 * ui_scale) + sw_sz), (200, 200, 200), thick_1)
+            cv2.putText(vis, f"{hex_col} | Met:{met:.1f} | R:{rough:.2f}", (card_x + int(14 * ui_scale), card_y + int(29 * ui_scale)),
+                        cv2.FONT_HERSHEY_SIMPLEX, f_card_swatch, (180, 180, 180), thick_1, cv2.LINE_AA)
+
+        # 5. Bottom Footer (Uncropped inside padded area)
+        bu_scale = 2.0 / max(1.0, float(bw))
+        bh_bu = bh * bu_scale
+        f_foot_main = 0.42 * ui_scale
+        f_foot_sub = 0.35 * ui_scale
+        cv2.putText(vis, f"Body Diam: {bw}px (2.00 BU) | Total H: {bh}px ({bh_bu:.2f} BU) | Edge Snapped",
+                    (int(20 * ui_scale), H - int(24 * ui_scale)), cv2.FONT_HERSHEY_SIMPLEX, f_foot_main, (0, 230, 255), thick_1, cv2.LINE_AA)
+        cv2.putText(vis, "High-Fidelity Optical Inspection & Modular Component Decomposition",
+                    (int(20 * ui_scale), H - int(8 * ui_scale)), cv2.FONT_HERSHEY_SIMPLEX, f_foot_sub, (140, 140, 140), thick_1, cv2.LINE_AA)
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         cv2.imwrite(output_path, vis)
 
-    def analyze(self, output_json_path: str = "geometry_design_doc.json", output_vis_path: str = "geometry_analysis_annotated.png", gemini_spec_path: Optional[str] = None) -> Dict[str, Any]:
-        """Executes full geometric analysis pipeline."""
-        print(f"[GeometryAnalyzer] Extracting high-fidelity dimensions for {self.image_path}...")
-
-        # 1. Segment foreground
+    def analyze(self, output_json_path: str = "geometry_design_doc.json",
+                output_vis_path: str = "geometry_analysis_annotated.png",
+                gemini_spec_path: Optional[str] = None,
+                masks_output_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Run the full analysis and write the design doc and annotated image."""
+        print(f"[GeometryAnalyzer] Measuring {self.image_path}...")
         fg_mask = self.segment_foreground()
-
-        # 2. Extract bounds
         bx, by, bw, bh, cx, cy = self.extract_bounds_and_center(fg_mask)
         total_pixels = int(np.sum(fg_mask > 0))
         fullness = round(total_pixels / float(max(1, bw * bh)), 3)
         aspect_ratio = round(float(bh / max(1, bw)), 3)
 
-        # 3. Silhouette profiles
-        y_coords, left_edges, right_edges = self.extract_silhouette_profile(fg_mask, by, by + bh, cx)
+        y_coords, left_edges, right_edges = self.extract_silhouette_profile(fg_mask, cx=cx)
+        poly_data = self.fit_silhouette_polynomials(y_coords, left_edges, right_edges) if len(y_coords) > 1 else {}
+        profile_mesh = self.generate_radial_profile_mesh(fg_mask)
 
-        # 4. Polynomial contours
-        poly_data = self.fit_silhouette_polynomials(y_coords, left_edges, right_edges)
-
-        # 5. 100-level radial profile mesh
-        profile_mesh = self.generate_radial_profile_mesh(y_coords, left_edges, right_edges, float(bw), num_levels=100)
-
-        # If gemini spec path wasn't provided, try resolving from common locations
+        # Reuse the project's vision analysis only if it was made for this image.
         if not gemini_spec_path:
-            cand = os.path.join(os.path.dirname(output_json_path), "gemini_vision_analysis.json")
+            cand = os.path.join(os.path.dirname(os.path.abspath(output_json_path)), "gemini_vision_analysis.json")
             if os.path.exists(cand):
-                gemini_spec_path = cand
+                try:
+                    with open(cand, "r", encoding="utf-8") as f:
+                        g_data = json.load(f)
+                    src = (g_data.get("analysis_meta", {}).get("source_image")
+                           or g_data.get("image_metadata", {}).get("source_path", ""))
+                    if os.path.basename(src).lower() == os.path.basename(self.image_path).lower():
+                        gemini_spec_path = cand
+                except (OSError, json.JSONDecodeError):
+                    pass
 
-        # 6. Decompose components
-        components = self.decompose_components(fg_mask, (bx, by, bw, bh), cx, gemini_spec_path)
+        components = self.decompose_components(fg_mask, (bx, by, bw, bh), cx, gemini_spec_path,
+                                               masks_output_dir=masks_output_dir)
 
         doc = {
+            "schema_version": GEOMETRY_DOC_SCHEMA_VERSION,
             "image_metadata": {
                 "source_path": self.image_path,
                 "image_width_px": self.w,
                 "image_height_px": self.h,
-                "has_alpha_channel": self.has_alpha
+                "has_alpha_channel": self.has_alpha,
             },
+            "segmentation": self.matting_info,
             "overall_dimensions": {
                 "bbox_pixels": [bx, by, bw, bh],
                 "body_diameter_px": bw,
@@ -372,11 +466,13 @@ class GeometryAnalyzer:
                 "center_x_px": round(cx, 1),
                 "center_y_px": round(cy, 1),
                 "foreground_area_pixels": total_pixels,
-                "silhouette_fullness_ratio": fullness
+                "silhouette_fullness_ratio": fullness,
             },
             "silhouette_contours": poly_data,
+            "radial_profile_definition": "harness.geometry.profile.radial_profile (alpha 0.5 crossing, rel_z 0=bottom, ratio to widest row)",
             "radial_profile_mesh": profile_mesh,
-            "components": components
+            "component_masks": self.component_mask_doc,
+            "components": components,
         }
 
         os.makedirs(os.path.dirname(os.path.abspath(output_json_path)), exist_ok=True)
@@ -386,7 +482,6 @@ class GeometryAnalyzer:
 
         self.generate_annotated_image(doc, output_vis_path)
         print(f"[GeometryAnalyzer] Saved annotated measurement image -> {output_vis_path}")
-
         return doc
 
 

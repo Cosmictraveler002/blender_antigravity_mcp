@@ -12,7 +12,7 @@ from typing import Dict, Any, Optional, List
 
 from harness.config import DEFAULT_CONFIG, HarnessConfig, ViewportCaptureConfig
 from harness.project_loader import ProjectDefinition
-from harness.blender.client import send_blender_code
+from harness.blender.client import send_blender_code, is_error
 
 
 class MultiViewportRenderer:
@@ -38,10 +38,15 @@ class MultiViewportRenderer:
     def __init__(self, config: Optional[HarnessConfig] = None):
         self.config = config or DEFAULT_CONFIG
 
-    def capture_all(self, project: ProjectDefinition) -> Dict[str, Any]:
+    def capture_all(self, project: ProjectDefinition, quality: str = "high", filter_views: str = "all") -> Dict[str, Any]:
         """
         Executes multi-viewport capture for the given project.
         Renders 14 viewports to `project.viewports_dir`.
+        
+        Args:
+            project: The project definition.
+            quality: 'fast' or 'high' for adaptive sampling.
+            filter_views: 'all' or 'primary_ortho'.
 
         Returns:
             Dict containing manifest of rendered files, metadata, and status.
@@ -79,9 +84,12 @@ class MultiViewportRenderer:
             "output_dir": project.viewports_dir.replace("\\", "/"),
             "resolution_x": vp_res_x,
             "resolution_y": vp_res_y,
-            "samples": samples,
+            "quality": quality,
+            "samples_fast": max(8, samples // 4),
+            "samples_high": samples,
             "padding_factor": padding,
             "camera_distance_factor": dist_factor,
+            "filter_views": filter_views,
             "viewports": self.VIEWPORT_CONFIGS
         }
 
@@ -99,11 +107,11 @@ capture_result = run_viewport_capture(params)
         port = self.config.blender.port
 
         print(f"[MultiViewportRenderer] Transmitting multi-viewport capture script to Blender ({host}:{port})...")
-        res = send_blender_code(exec_payload, host=host, port=port)
+        res = send_blender_code(exec_payload, host=host, port=port, timeout=vp_cfg.timeout)
 
-        if not res or res.get("status") == "error":
+        if is_error(res):
             err_msg = res.get("message", "Unknown error from Blender") if res else "No response from Blender"
-            raise RuntimeError(f"Multi-viewport capture failed: {err_msg}")
+            raise RuntimeError(f"Multi-viewport capture failed ({res.get('error_type', 'error') if res else 'none'}): {err_msg}")
 
         # Verify renders on disk
         verified_viewports = []

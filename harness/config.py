@@ -46,6 +46,7 @@ class ViewportCaptureConfig:
     padding_factor: float = 1.25        # Bounding box frame padding factor
     camera_distance_factor: float = 3.2 # Orbit radius = bbox_radius * distance_factor
     include_gemini_analysis: bool = False
+    timeout: float = 1800.0             # Seconds to wait for the whole multi-view render job
 
 
 @dataclass

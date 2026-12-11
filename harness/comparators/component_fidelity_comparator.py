@@ -7,10 +7,9 @@ Focuses on extracting actionable refinement cues (geometry, textures, scale).
 """
 
 import os
-import json
-import base64
-import urllib.request
 from typing import Dict, Any, Optional
+
+from harness.utils import gemini_client
 
 COMPONENT_FIDELITY_SCHEMA = {
     "type": "object",
@@ -41,9 +40,9 @@ COMPONENT_FIDELITY_SCHEMA = {
 class ComponentFidelityComparator:
     """Uses Gemini Vision to compare a component-specific render against the master reference image."""
 
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.0-flash"):
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.model_name = model_name
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
+        self.api_key = api_key if api_key is not None else gemini_client.api_key()
+        self.model_name = gemini_client.model_name(model_name)
 
     def compare(self, reference_image_path: str, render_image_path: str, component_name: str) -> Dict[str, Any]:
         """
@@ -60,85 +59,42 @@ class ComponentFidelityComparator:
         print(f"[ComponentFidelity] Analyzing '{component_name}' fidelity vs reference image...")
 
         if not self.api_key:
-            print("[ComponentFidelity] WARNING: No GEMINI_API_KEY found. Generating dummy report.")
+            print("[ComponentFidelity] No GEMINI_API_KEY: component fidelity not measured.")
             return self._generate_fallback_report(component_name)
 
         try:
             return self._call_gemini_api(reference_image_path, render_image_path, component_name)
-        except Exception as e:
+        except gemini_client.GeminiError as e:
             print(f"[ComponentFidelity] Gemini API call failed: {e}")
             return self._generate_fallback_report(component_name)
 
     def _call_gemini_api(self, ref_img_path: str, render_img_path: str, component_name: str) -> Dict[str, Any]:
-        """Query the Gemini REST API with two images."""
-        def encode_img(path):
-            with open(path, "rb") as f:
-                img_bytes = f.read()
-            b64_img = base64.b64encode(img_bytes).decode("utf-8")
-            ext = os.path.splitext(path)[1].lower()
-            mime_type = "image/jpeg" if ext in [".jpg", ".jpeg"] else "image/png"
-            return mime_type, b64_img
-
-        mime_ref, b64_ref = encode_img(ref_img_path)
-        mime_ren, b64_ren = encode_img(render_img_path)
-
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={self.api_key}"
-
+        """Two images in, structured fidelity report out."""
         prompt = (
-            f"You are an expert 3D artist reviewing a generated 3D scene. "
-            f"The first image is the original reference photograph. The second image is a close-up/alternate angle render of the '{component_name}' from our generated 3D model. "
-            f"Compare the '{component_name}' in the generated render to the corresponding element in the reference image. "
-            f"Identify missing geometric details, missing texture details, and proportional discrepancies. "
-            f"Provide actionable recommendations. "
-            f"Respond ONLY with valid JSON matching this exact schema: "
-            + json.dumps(COMPONENT_FIDELITY_SCHEMA)
+            "You are an expert 3D artist reviewing a generated 3D scene. "
+            f"The first image is the original reference photograph. The second image is a close-up or "
+            f"alternate-angle render of the '{component_name}' from the generated 3D model. "
+            f"Compare the '{component_name}' in the render to the same element in the reference. "
+            "Identify missing geometric details, missing texture details and proportional discrepancies, "
+            "and give specific, actionable recommendations."
         )
-
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inline_data": {
-                                "mime_type": mime_ref,
-                                "data": b64_ref
-                            }
-                        },
-                        {
-                            "inline_data": {
-                                "mime_type": mime_ren,
-                                "data": b64_ren
-                            }
-                        }
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "response_mime_type": "application/json"
-            }
-        }
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
+        parsed, meta = gemini_client.generate_json(
+            prompt, [ref_img_path, render_img_path], schema=COMPONENT_FIDELITY_SCHEMA,
+            model=self.model_name, key=self.api_key,
         )
-
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            resp_data = json.loads(resp.read().decode("utf-8"))
-
-        text_content = resp_data["candidates"][0]["content"]["parts"][0]["text"]
-        return json.loads(text_content)
+        parsed["is_fallback"] = False
+        parsed["model"] = meta.get("model")
+        return parsed
 
     def _generate_fallback_report(self, component_name: str) -> Dict[str, Any]:
-        """Generate a fallback report if API fails or key is missing."""
+        """No API result: say so, with no score and no actions (nothing invented)."""
         return {
             "component_name": component_name,
-            "fidelity_score": 65.0,
-            "missing_geometry_details": ["Fallback: Detail missing"],
-            "missing_texture_details": ["Fallback: Texture missing"],
-            "proportional_discrepancies": ["Fallback: Scale might be slightly off"],
-            "recommended_actions": ["Fallback: Check scale and placement"]
+            "is_fallback": True,
+            "fidelity_score": None,
+            "missing_geometry_details": [],
+            "missing_texture_details": [],
+            "proportional_discrepancies": [],
+            "recommended_actions": [],
+            "note": "Not measured: Gemini API key missing or call failed",
         }

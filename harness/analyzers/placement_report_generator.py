@@ -1,5 +1,5 @@
 """
-Generalized 3D Element Placement & Viewpoint Report Generator (v4.0.0)
+Generalized 3D Element Placement & Viewpoint Report Generator
 ======================================================================
 Object-agnostic spatial placement synthesizer.
 Translates 2D image analysis into calibrated 3D transforms, bounding volumes,
@@ -10,6 +10,7 @@ import os
 import sys
 import json
 from typing import Dict, Any, List
+from harness import __version__
 
 
 class PlacementReportGenerator:
@@ -98,7 +99,7 @@ class PlacementReportGenerator:
         report = {
             "meta": {
                 "source_image": self.geom.get("image_metadata", {}).get("source_path", "reference.png"),
-                "framework_version": "4.0.0",
+                "framework_version": __version__,
                 "coordinate_system": {
                     "origin": "BASE_CENTER_ON_GROUND (Z=0.0)",
                     "axis_orientation": "X=RIGHT, Y=FORWARD (camera facing), Z=VERTICAL UP",
