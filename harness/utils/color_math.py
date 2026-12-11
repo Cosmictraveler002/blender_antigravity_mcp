@@ -32,6 +32,23 @@ def linear_to_srgb(rgb: Tuple[float, float, float]) -> Tuple[float, float, float
     return (_to_srgb(rgb[0]), _to_srgb(rgb[1]), _to_srgb(rgb[2]))
 
 
+def srgb_to_linear_array(rgb: np.ndarray) -> np.ndarray:
+    """Vectorised sRGB [0,1] -> linear (any shape)."""
+    rgb = np.asarray(rgb, dtype=np.float64)
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb_array(lin: np.ndarray) -> np.ndarray:
+    """Vectorised linear -> sRGB [0,1] (any shape); negatives clip to 0."""
+    lin = np.clip(np.asarray(lin, dtype=np.float64), 0.0, None)
+    return np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * lin ** (1.0 / 2.4) - 0.055)
+
+
+def delta_e_srgb(rgb1, rgb2) -> float:
+    """CIEDE2000 between two display-sRGB colours in [0,1]."""
+    return compute_ciede2000(rgb_to_lab(tuple(rgb1)), rgb_to_lab(tuple(rgb2)))
+
+
 # ─── sRGB → CIE XYZ (D65) ────────────────────────────────────────────────────
 
 # IEC 61966-2-1 sRGB to XYZ matrix (D65 illuminant)
@@ -205,7 +222,7 @@ def delta_e_to_fidelity(delta_e: float) -> float:
 def rgb_to_hex(rgb: Tuple[float, float, float]) -> str:
     """Convert normalized RGB [0,1] to hex color string '#rrggbb'."""
     return "#{:02x}{:02x}{:02x}".format(
-        int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255)
+        *(int(round(min(1.0, max(0.0, float(c))) * 255)) for c in rgb[:3])
     )
 
 

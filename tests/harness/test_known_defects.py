@@ -1,9 +1,10 @@
 """
-Reviewed defects scheduled for later refactor stages.
+Defects found in the review, kept as regression tests once fixed.
 
-Each test asserts the *correct* behaviour and is a strict xfail: it fails today
-and starts "passing unexpectedly" (which errors) once the stage fixes it, so the
-marker must be removed together with the fix.
+A defect not fixed yet is a strict xfail (``known_defect``): it starts
+"passing unexpectedly" (which errors) once fixed, so the marker goes with the
+fix. Fixed so far: profile length mismatch (features), sRGB values in linear
+sockets and the palette crash on flat images (Stage 2).
 """
 
 import json
@@ -35,8 +36,6 @@ def test_radial_profile_lengths_match(tmp_path):
     assert len(rendered["radial_profile_mesh"]) == len(target)
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="Stage 2: base_color_rgba holds display sRGB but is written to linear shader sockets")
 def test_bsdf_base_color_is_linear(tmp_path):
     from harness.analyzers.color_texture_analyzer import ColorTextureAnalyzer
     from harness.analyzers.geometry_analyzer import GeometryAnalyzer
@@ -57,8 +56,6 @@ def test_bsdf_base_color_is_linear(tmp_path):
     assert rgba[:3] == pytest.approx(list(expected), abs=0.01)
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(strict=True, reason="Stage 2: palette k-means indexes past bincount when the image has fewer distinct colours than k")
 def test_palette_handles_flat_colour_image(tmp_path):
     from harness.analyzers.color_texture_analyzer import ColorTextureAnalyzer
 

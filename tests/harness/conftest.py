@@ -123,6 +123,12 @@ def isolated_session_token(monkeypatch, tmp_path_factory):
     # Deterministic segmentation whatever is installed (rembg would download
     # weights); the model backend has its own opt-in test.
     monkeypatch.setenv("HARNESS_MATTING_BACKEND", "classical")
+    # No network from tests: no Gemini key, empty PBR library catalogue.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("HARNESS_TEXTURE_CACHE", str(home / "texture_cache"))
+    from harness.materials import pbr_engine
+    monkeypatch.setattr(pbr_engine.PolyHavenClient, "catalogue", lambda self: {})
     return TEST_TOKEN
 
 

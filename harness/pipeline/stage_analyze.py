@@ -5,9 +5,9 @@ Orchestrates the unified multi-modal vision and material pipeline:
   0. Reference preparation → grid sheet split, soft-alpha matting of every view
   1. GeminiVisionAnalyzer → Semantic descriptors with per-component boxes
   2. GeometryAnalyzer → Dimensions, shared silhouette profile, component masks
-  3. ColorTextureAnalyzer → CIE Lab K-Means palette, Gabor texture isotropy, BSDF
+  3. ColorTextureAnalyzer → white-balanced, mask-based colour and BSDF estimates
   4. PlacementReportGenerator → 6-view spatial element placement report
-  5. PBRMaterialEngine → Queries PolyHaven/ambientCG, downloads maps & procedural fallback
+  5. Materials (Stage 2) → photo-derived tiles, decals, material_manifest.json
   6. Merges all into master_3d_design_specification.json
 """
 
@@ -38,14 +38,15 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
         - color_texture_design_doc.json
         - color_texture_swatches.png
         - placement_report.json
-        - material_manifest.json
+        - material_manifest.json (schema 2), material_layers_overlay.png, apply_materials.py
         - master_3d_design_specification.json
     Writes to project.reports_dir:
         - placement_report.md
     (The structural mesh profile runs in the Compare stage, against the
     generated model.)
     Writes to project.textures_dir:
-        - Downloaded or synthesized PBR texture maps per component
+        - <component>/{albedo,roughness,normal,height}.png, <component>/decals/*.png
+    Writes to outputs/texture_requests/<component>/ when a tile still needs an image
 
     Returns:
         The master design specification dict.
@@ -54,7 +55,6 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     from harness.analyzers.geometry_analyzer import GeometryAnalyzer
     from harness.analyzers.color_texture_analyzer import ColorTextureAnalyzer
     from harness.analyzers.placement_report_generator import PlacementReportGenerator
-    from harness.materials.pbr_engine import PBRMaterialEngine
 
     image_path = project.reference_image
     output_dir = project.specs_dir
@@ -157,7 +157,9 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
 
     # 3. Color & Texture Analysis
     print("\n>>> STAGE 1.3: SCIENTIFIC COLOR PALETTE, CIEDE2000 & SURFACE TEXTURE PROFILING")
-    color_engine = ColorTextureAnalyzer(image_path, geometry_doc_path=geom_json)
+    color_engine = ColorTextureAnalyzer(image_path, geometry_doc_path=geom_json,
+                                        alpha_path=reference_alpha_path,
+                                        materials_settings=project.materials)
     color_doc = color_engine.analyze(output_json_path=color_json, output_vis_path=color_vis)
 
     # 4. Element Placement & Multi-Viewpoint Report
@@ -165,43 +167,9 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     placement_gen = PlacementReportGenerator(geom_json_path=geom_json, color_json_path=color_json)
     placement_doc = placement_gen.generate_report(output_json=placement_json, output_md=placement_md)
 
-    # 5. PBR Material Retrieval & Download Engine
-    print("\n>>> STAGE 1.5: PBR REPOSITORY SEARCH (POLYHAVEN/AMBIENTCG) & TEXTURE DOWNLOAD")
-    pbr_engine = PBRMaterialEngine()
-    materials_resolved = {}
-
-    components = gemini_doc.get("components", [])
-    if not components:
-        # Fallback to color doc components if Gemini has none
-        components = [{"component_id": "main_body", "category": "metal", "pbr_material_keywords": ["metal"]}]
-
-    for comp in components:
-        cid = comp["component_id"]
-        cat = comp.get("category", "generic")
-        keywords = comp.get("pbr_material_keywords", [cat])
-        target_color = comp.get("color_hex")
-
-        # Prioritize physical measured parameters from ColorTextureAnalyzer if available
-        comp_mat = color_doc.get("component_materials", {}).get(cid, {}).get("principled_bsdf", {})
-        roughness = comp_mat.get("roughness", comp.get("estimated_roughness", 0.5))
-        metallic = comp_mat.get("metallic", comp.get("estimated_metallic", 0.0))
-
-        comp_tex_dir = os.path.join(project.textures_dir, cid)
-        resolved = pbr_engine.resolve_material(
-            component_id=cid,
-            keywords=keywords,
-            category=cat,
-            target_dir=comp_tex_dir,
-            target_color_hex=target_color,
-            estimated_roughness=roughness,
-            estimated_metallic=metallic,
-            resolution="1k"
-        )
-        materials_resolved[cid] = resolved
-
-    with open(material_manifest_json, "w", encoding="utf-8") as f:
-        json.dump(materials_resolved, f, indent=2)
-    print(f"[PBREngine] Material manifest saved -> {material_manifest_json}")
+    # 5. Materials (Stage 2): photo-derived textures, decals, manifest
+    from harness.pipeline.stage_materials import run_materials
+    material_manifest = run_materials(project, config)
 
     # 7. Master Specification Merge
     master_spec = {
@@ -215,7 +183,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
                 "GeometryAnalyzer",
                 "ColorTextureAnalyzer",
                 "PlacementReportGenerator",
-                "PBRMaterialEngine"
+                "Materials"
             ]
         },
         "segmentation": seg_doc,
@@ -224,7 +192,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
         "geometry": geom_doc,
         "materials_and_colors": color_doc,
         "placement_and_viewpoints": placement_doc,
-        "pbr_materials": materials_resolved,
+        "materials": material_manifest,
     }
 
     with open(master_json, "w", encoding="utf-8") as f:
@@ -252,6 +220,7 @@ def run_analysis(project: ProjectDefinition, config: HarnessConfig) -> Dict[str,
     print(f"10. Material Manifest (JSON)  : {material_manifest_json}")
     print(f"11. Master Specification      : {master_json}")
     print(f"12. Textures Directory        : {project.textures_dir}")
+    print(f"13. Material Layers Overlay   : {os.path.join(output_dir, 'material_layers_overlay.png')}")
     print("=" * 76)
 
     return master_spec

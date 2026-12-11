@@ -10,7 +10,7 @@ A production-grade, multi-modal **2D Reference Image to 3D Blender Reconstructio
 ### Key Capabilities & Architectural Highlights
 - 🔄 **Auto-Rebuild on Structural Recommendations**: Automatically escalates from micro parameter nudges to clean procedural re-generation in Blender whenever topological or aspect ratio discrepancies are detected.
 - 📐 **Multi-POV Photogrammetry & Master Specification Pipeline**: Calibrates spatial resolution (mm/px) and verifies cross-view coherence to emit `multi_pov_dimensional_specification.json`, which compiles directly into `master_3d_design_specification.json` as the authoritative blueprint for 3D model generation.
-- 🎨 **Packaging Diffuse Substrate Tinting (`LabelTint`)**: Inserts dynamic `ShaderNodeMix` RGBA Multiply nodes in the shader graph, preventing packaging textures from blocking closed-loop color calibration.
+- 🎨 **Photo-Derived Materials**: White-balanced colours measured inside each part's mask, seamless tiles cut from the photo (or made by Nano Banana), labels and logos extracted as RGBA decals, and a manifest that builds layered Principled BSDF materials in Blender.
 - 🎯 **Multi-Gate Component Convergence**: Rigorous validation enforcing aspect ratio ($\le 2\%$), component vertical span ($\le 0.8\%$), perceptual color difference ($\Delta E_{00} \le 6.5$), and radial contour MAE ($\le 0.040$) for $\ge 92.0\%$ fidelity.
 - 📸 **14-Camera Multi-Viewport 360° Capture**: Automated spherical orbit verification capturing orthographic and perspective views with symmetry IoU analysis.
 
@@ -44,14 +44,18 @@ Blender-MCP/
 │   │   ├── gemini_analyzer.py         # Multi-modal semantic & typography extraction
 │   │   ├── geometry_analyzer.py       # Radial profile mesh, aspect ratios, landmarks
 │   │   ├── structural_geometry_analyzer.py # 7-Step BMesh profiling, symmetry & primitives
-│   │   ├── color_texture_analyzer.py  # CIE L*a*b* K-Means, Gabor filters, BSDF synthesis
+│   │   ├── color_texture_analyzer.py  # Mask-based colour, palette, texture descriptors
 │   │   ├── placement_report_generator.py # Multi-viewpoint spatial element placement
 │   │   └── viewport_analyzer.py       # 360° silhouette, coverage & symmetry analyzer
 │   ├── comparators/                   # Verification Engine
 │   │   └── render_geometry_comparator.py # 100-level radial mesh, CIEDE2000 ΔE, Procrustes
-│   ├── materials/                     # PBR Texture Retrieval & Synthesis Engine
-│   │   ├── pbr_engine.py              # PolyHaven / ambientCG REST client & ranking
-│   │   └── material_node_builder.py   # Procedural bpy Principled BSDF node trees
+│   ├── materials/                     # Stage 2: photo-derived materials
+│   │   ├── photometry.py              # White balance, highlights, albedo / roughness / metallic
+│   │   ├── surfaces.py                # Base vs decal split, seamless tiles, normal/roughness maps
+│   │   ├── nano_banana.py             # Gemini image backend + manual texture requests
+│   │   ├── pbr_engine.py              # PolyHaven detail maps (secondary source)
+│   │   ├── material_node_builder.py   # Blender-side material construction from the manifest
+│   │   └── builder.py                 # Orchestration -> material_manifest.json (schema 2)
 │   ├── refiners/                      # Closed-Loop Feedback Optimization Engine
 │   │   ├── base_refiner.py            # Abstract controller, render triggers & convergence
 │   │   ├── refiner_generator.py       # Spec-driven refiner synthesizer (zero hardcoding)
@@ -75,7 +79,8 @@ Blender-MCP/
 │           ├── renders/               # Viewport & Cycles renders (plus viewports/ 14 angles)
 │           ├── specs/                 # JSON design specifications (multi_pov_dimensional_specification.json, master_3d_design_specification.json)
 │           ├── reports/               # Markdown summaries, contact sheets & collages
-│           └── textures/              # Downloaded / synthesized PBR textures
+│           ├── textures/              # <component>/{albedo,roughness,normal,height}.png, decals/
+│           └── texture_requests/      # Prompts for textures to make by hand (drop result.png here)
 │
 └── mcp_server/                        # Antigravity Model Context Protocol Server
     ├── server.py                      # Windows-native binary stdio server
@@ -150,6 +155,9 @@ py -m harness run pyana_reka_can
 # Stage 1: Computer Vision & Feature Extraction
 py -m harness run pyana_reka_can --stage analyze
 
+# Materials only (part of analyze; re-run after dropping a result.png into texture_requests/)
+py -m harness run pyana_reka_can --stage materials
+
 # Stage 2: Blender 3D Model Generation
 py -m harness run pyana_reka_can --stage generate
 
@@ -177,8 +185,8 @@ py -m harness run pyana_reka_can --dry-run
 
 | Stage | Name | Key Algorithms & Operations | Output Artifacts |
 | :--- | :--- | :--- | :--- |
-| **Stage 1** | **Analyze** | • Soft-alpha matting of every reference view (model, existing alpha, or classical backdrop fit)<br>• Grid-sheet splitting into named views<br>• Component masks refined from vision-analysis boxes<br>• Shared silhouette profile (100 levels, sub-pixel edges)<br>• CIE L\*a\*b\* K-Means palette clustering<br>• Gabor filter anisotropy & frequency analysis<br>• Spatial coordinate mapping from 6 orthographic views<br>• Multi-POV photogrammetry & cross-view coherence (`BaseObjective`) | `reference_rgba.png`, `views/*`, `segmentation.json`<br>`masks/*.png`, `component_masks.json`<br>`multi_pov_dimensional_specification.json`<br>`multi_pov_dimensional_report.md`<br>`geometry_design_doc.json` (schema 5)<br>`color_texture_design_doc.json`<br>`placement_report.json` / `.md`<br>`master_3d_design_specification.json` (compiled blueprint) |
-| **Stage 2** | **Generate** | • Procedural mesh synthesis in Blender driven by `master_3d_design_specification.json` (compiled directly from `multi_pov_dimensional_specification.json`)<br>• Principled BSDF shader setup<br>• Procedural PBR texture baking<br>• Studio lighting & camera framing | Active 3D Blender scene<br>`initial_render.png` |
+| **Stage 1** | **Analyze** | • Soft-alpha matting of every reference view (model, existing alpha, or classical backdrop fit)<br>• Grid-sheet splitting into named views<br>• Component masks refined from vision-analysis boxes<br>• Shared silhouette profile (100 levels, sub-pixel edges)<br>• White-balanced, mask-based colours; CIE L\*a\*b\* palette<br>• Materials: seamless tiles, RGBA decals, roughness/metallic estimates, layered BSDF manifest<br>• Spatial coordinate mapping from 6 orthographic views<br>• Multi-POV photogrammetry & cross-view coherence (`BaseObjective`) | `reference_rgba.png`, `views/*`, `segmentation.json`<br>`masks/*.png`, `component_masks.json`<br>`multi_pov_dimensional_specification.json`<br>`multi_pov_dimensional_report.md`<br>`geometry_design_doc.json` (schema 5)<br>`color_texture_design_doc.json`<br>`material_manifest.json` (schema 2), `apply_materials.py`<br>`textures/<component>/*`, `texture_requests/*`<br>`placement_report.json` / `.md`<br>`master_3d_design_specification.json` (compiled blueprint) |
+| **Stage 2** | **Generate** | • Procedural mesh synthesis in Blender driven by `master_3d_design_specification.json` (compiled directly from `multi_pov_dimensional_specification.json`)<br>• Materials built from `material_manifest.json` (`apply_materials.py`)<br>• Studio lighting & camera framing | Active 3D Blender scene<br>`initial_render.png` |
 | **Stage Capture** | **Capture** | • 14-camera spherical orbit (6 ortho + 8 perspective)<br>• Transparent film background capture with headlight fill<br>• Lateral & anterior-posterior silhouette symmetry IoU<br>• 4×4 visual contact sheet montage generation | `renders/viewports/*.png`<br>`viewport_manifest.json`<br>`viewport_analysis_report.json`<br>`viewport_contact_sheet.png` |
 | **Stage 3** | **Compare** | • Dual-analysis `GeometryAnalyzer` (identical model)<br>• 100-level radial mesh MAE & Procrustes metric<br>• Component CIEDE2000 color delta ($\Delta E_{00}$)<br>• Structural recommendation tagging (`is_structural`, `requires_rebuild`)<br>• 7-step structural profile of the generated mesh (needs Blender)<br>• 1:1 normalized baseline side-by-side diagnostic | `comparison_report.json`<br>`structural_geometry_report.json` / `.md`<br>`render_geometry_annotated.png`<br>`comparison_side_by_side.png` |
 | **Stage 4** | **Refine** | • Closed-loop proportional feedback controller<br>• Auto-Rebuild escalation on structural recommendations<br>• Multi-gate component convergence validation<br>• Diffuse substrate tinting (`LabelTint` multiplier) | Updated Blender scene<br>`refinement_log.json` |
@@ -264,22 +272,37 @@ Benchmark: `python -m harness benchmark nexus_camera` writes `outputs/reports/be
 
 ---
 
-## 💻 Compute Hardware Support Matrix & Multi-Tier SVBRDF Engine
+## 🎨 Materials and textures (Stage 2)
 
-The harness features an automatic compute discovery and tiered execution cascade (`SVBRDFEngine` & `HardwareDeviceProber`):
+Materials come from the reference photo, not from a texture library:
 
-| Hardware Class | Active Tier | Compute Acceleration | Typical Latency | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA Discrete GPU** (RTX 3060+, A4000+) | **Tier 1: Local FP16** | CUDA Tensor Cores + PyTorch | ~120–250 ms/crop | Requires `torch` with CUDA and `model_fp16.safetensors` |
-| **Cloud REST API** (No Local GPU) | **Tier 2: Cloud API** | HuggingFace / Replicate | ~1.5–3.0 s/crop | Enabled via API tokens; 10s auto-timeout fallback |
-| **AMD APU** (Ryzen 3000/4000/5000/6000/7000) | **Tier 3: OpenCL APU** | OpenCL 2.0 via `cv2.ocl` (`gfx902`+) | ~8–12 ms/crop | Zero-copy UMA shared memory architecture |
-| **Intel Integrated** (Iris Xe / UHD) | **Tier 3: OpenCL APU** | OpenCL via Intel NEO | ~10–15 ms/crop | UMA shared RAM offload |
-| **Pure CPU Host** (No GPU / iGPU) | **Tier 3: CPU SIMD** | NumPy SIMD Vectorized | ~12–20 ms/crop | Universal terminal fallback |
+1. **Photometry**: the backdrop is made neutral (white balance in linear light; exposure kept unless you give a grey card). Each part's albedo is the median of its diffuse pixels inside its mask, highlights excluded; roughness comes from the size of the highlight; metallic from the part's material words, then highlight colour. Every value has a confidence.
+2. **Surfaces**: each part is split into a **base** and **decals**.
+   - Base `flat`: one colour and a roughness value (plain paint, plastic).
+   - Base `tile`: a visible grain (leatherette, knurling). A seamless tile is cut from the largest clean patch, de-lit, made seamless, normalised to the measured colour, with normal, height and roughness maps.
+   - Decals: printed text and logos found by contrast against the surface around them. Single-colour print is unmixed into a constant ink colour plus soft alpha (no halo); multi-colour artwork keeps the photo pixels. Glass parts get no decals (reflections aren't print).
+3. **Better tiles**: if `GEMINI_API_KEY` is set, Nano Banana (`gemini-2.5-flash-image`) makes the tile from the cut-out; the answer is cached. Without a key, the stage writes `outputs/texture_requests/<part>/prompt.md` + `input.png`: generate the image anywhere, save it as `result.png` there and run `--stage materials` again. Every external image is checked (size, colour, seams) and colour-normalised before use.
+4. **Library (secondary)**: PolyHaven is only used for normal/roughness detail when a textured part has no usable patch. It needs two matching words including a shared material class, a colour close to the part's, and no weathered or architectural look; its albedo is never used.
+5. **Blender**: `outputs/specs/apply_materials.py` builds one material per part (base → decal Mix layers → Principled BSDF), matched to objects by the `component_id` custom property or by name. Meshes without UVs get box projection and bump from height. Each decal needs a UV map named as in the manifest (`decal_<part>_<n>`), made by the generator when it places the decal.
 
-### Environment Variables
-- `SVBRDF_TIER_FORCE`: Force a specific tier (`tier_1_local_gpu`, `tier_2_cloud_api`, `tier_3_apu_cpu`).
-- `HUGGINGFACE_API_TOKEN`: Enables Tier 2 HuggingFace Inference API (`deeplearning/svbrdf-estimation`).
-- `REPLICATE_API_TOKEN`: Enables Tier 2 Replicate cloud prediction secondary fallback.
+`project.yaml` settings (all optional):
+
+```yaml
+materials:
+  texture_backend: auto      # auto | nano_banana | inhouse | manual
+  library: true              # PolyHaven detail maps as a last resort
+  grey_card: [x, y, w, h]    # neutral patch in the reference image
+  grey_card_reflectance: 0.18
+  cylindrical_decals: false  # unwrap decals on vertical cylinders (default on for bottles, cans, jars)
+  uniform_below: 2.5         # grain strength (L*) below which a base is flat
+```
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `NANO_BANANA_MODEL` | `gemini-2.5-flash-image` | Gemini image model for tiles |
+| `HARNESS_TEXTURE_CACHE` | `~/.blender_mcp/texture_cache` | PolyHaven catalogue and map cache |
+
+Check `outputs/specs/material_layers_overlay.png` (decal boxes in magenta, tile patches in cyan). Resolution matters: a 500-px-wide reference gives 30-px tiles and barely legible logos; use the largest source image you have.
 
 ---
 

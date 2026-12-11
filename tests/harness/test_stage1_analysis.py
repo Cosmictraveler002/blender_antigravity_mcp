@@ -172,15 +172,12 @@ def test_fallback_flat_substrate_does_not_crash(tmp_path):
 
 def test_analyze_stage_never_writes_fallback_as_real_analysis(make_project, monkeypatch):
     from harness.config import DEFAULT_CONFIG
-    from harness.materials import pbr_engine
     from harness.pipeline.stage_analyze import run_analysis
     from harness.project_loader import load_project
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.setattr(pbr_engine.PBRMaterialEngine, "resolve_material", lambda self, **k: {"status": "skipped"})
     root = make_project("demo")
-    # Noisy product shot: the flat silhouette trips the known Stage 2 palette defect.
     img, *_ = product_scene(background="textured")
     cv2.imwrite(os.path.join(root, "projects", "demo", "reference", "reference.png"), img)
     project = load_project("demo", harness_root=root)

@@ -88,7 +88,8 @@ def _downsample(a: np.ndarray) -> np.ndarray:
     return a.reshape(h // SS, SS, w // SS, SS, *a.shape[2:]).mean(axis=(1, 3))
 
 
-def product_scene(width=480, height=300, background="plain", shadow=True, label=True, seed=0):
+def product_scene(width=480, height=300, background="plain", shadow=True, label=True, seed=0,
+                  logo=False, grip_texture=False, highlight=False, cast=None):
     """
     A camera-like product on a studio backdrop, with exact ground truth.
 
@@ -99,6 +100,13 @@ def product_scene(width=480, height=300, background="plain", shadow=True, label=
 
     background: "plain" | "gradient" (vertical gradient + vignette) |
                 "textured" (gradient plus fine noise)
+    Stage 2 extras (all off by default):
+      logo: white blocky letters printed on the body right of the lens
+      grip_texture: pebbled grain on the grip
+      highlight: a soft highlight on the body below the logo (True, or a
+                 number scaling its width: 0.3 sharp ... 2 broad)
+      cast: (r, g, b) multipliers in linear light applied to the whole image
+            (a colour cast for white-balance tests)
 
     Returns (bgr uint8 image, ground-truth alpha float, parts dict of bool
     masks at output resolution, boxes dict of box_2d per part).
@@ -140,11 +148,36 @@ def product_scene(width=480, height=300, background="plain", shadow=True, label=
     paint(lens, (22, 22, 24))
     paint(_disc(H, W, 240 * s, 175 * s, 30 * s), (40, 55, 45))  # glass
 
+    if grip_texture:
+        g_rng = np.random.default_rng(seed + 1000)
+        grain = g_rng.normal(0.0, 1.0, (H // s, W // s)).astype(np.float32)
+        grain = np.kron(grain, np.ones((s, s), np.float32))[:H, :W]
+        img[grip] = img[grip] * (1.0 + 0.35 * grain[grip])[:, None]
+
+    if highlight:
+        hw = float(highlight) if not isinstance(highlight, bool) else 1.0   # width scale
+        d = ((xx - 318 * s) / (6 * hw * s)) ** 2 + ((yy - 200 * s) / (10 * hw * s)) ** 2
+        lift = np.exp(-d) * 70.0
+        img[body] = img[body] + lift[body][:, None]
+
+    logo_mask = np.zeros((H, W), dtype=bool)
+    if logo:
+        for k in range(4):   # four 2-px strokes "letters" with a bar each
+            x0 = (302 + k * 9) * s
+            logo_mask |= _rect(H, W, x0, 116 * s, x0 + 2 * s, 128 * s)
+            logo_mask |= _rect(H, W, x0, 116 * s, x0 + 6 * s, 118 * s)
+        paint(logo_mask, (235, 235, 232))
+
     if label:
         # Small blocky "text" strokes in the top-left corner
         for k in range(6):
             x0 = (8 + k * 9) * s
             paint(_rect(H, W, x0, 8 * s, x0 + 6 * s, 17 * s) & ~_rect(H, W, x0 + 2 * s, 10 * s, x0 + 4 * s, 15 * s), (20, 20, 20))
+
+    if cast is not None:
+        lin = (img / 255.0) ** 2.2
+        lin = lin * np.array(cast[::-1], dtype=np.float32)   # given as RGB, image is BGR
+        img = np.clip(lin, 0, 1) ** (1 / 2.2) * 255.0
 
     out = _downsample(img)
     if background == "textured":
@@ -167,6 +200,8 @@ def product_scene(width=480, height=300, background="plain", shadow=True, label=
     regions = {
         "label": (0, 0, 70, 25),                   # x0, y0, x1, y1
         "shadow_only": (150, 242, 330, 254),
+        "logo": _downsample(logo_mask.astype(np.float32)) >= 0.5,
+        "highlight_centre": (318, 200),
     }
     return out, alpha, parts, boxes, regions
 

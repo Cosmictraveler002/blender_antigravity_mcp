@@ -1,6 +1,6 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
-**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 next
+**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 implemented (live Blender render check to run on your machine); Stage 3 next
 **Branch:** `claude/repo-review-pipelines-4c1xoh` (based on `features`, which is now the main line; `main` is behind it)
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
@@ -129,6 +129,25 @@ For each component mask, classify the surface region into:
 **Acceptance:**
 - Unit: sRGB↔linear round-trip; tileability check (seam ΔE across wrap edge ≤ 2); albedo normalisation reproduces the target mean within ΔE ≤ 1.
 - Blender: render a flat-lit plane with each material; measured mean colour within ΔE₀₀ ≤ 2 of `albedo_srgb` under the Standard view transform.
+
+### Stage 2 status (implemented)
+
+- 2A `harness/materials/photometry.py`: backdrop white balance in linear light (grey-card override with reflectance; coloured or black backdrops skipped), adaptive specular mask inside the mask, albedo / roughness (highlight half-max radius and contrast) / metallic (material words, then highlight colour), each with a confidence. Palette crash and sRGB-in-linear-socket defects fixed (now regression tests). The colour analyzer uses the Stage 1 masks and the same estimators.
+- 2B `harness/materials/surfaces.py`: base / decal split (k-means base colour, locally spread; outliers grouped into decals; groups must beat their ring by ΔL* or Δa*b* ≥ 15; groups hugging an internal part boundary are dropped as mask leakage; bright single blobs are highlights, multi-blob bright groups are print). Single-colour print is unmixed into ink colour + soft alpha; multi-colour keeps photo pixels with bled edges. Tiles: largest square away from coarse edges and thin lines, de-lit, seamless (variance-preserving half-shift blend), low frequencies flattened, albedo normalised, OpenGL normal / height / roughness maps. Cylindrical decal unwrap (on for bottle/can/jar types). Glass-like parts: flat, no decals.
+- 2B′ `harness/materials/nano_banana.py`: Gemini image model (default `gemini-2.5-flash-image`, `NANO_BANANA_MODEL`), key in a header, answers cached by prompt + input hash. Order: user `result.png` > Nano Banana > in-house tile; a request folder is written whenever no AI result was used (the in-house tile is used meanwhile). External images: size ≥ 128, raw mean ΔE₀₀ ≤ 15 (only rejects wrong content, since the albedo is normalised afterwards), made seamless if they aren't.
+- 2C `harness/materials/pbr_engine.py`: PolyHaven detail maps only (never albedo), only when a textured part has no usable patch. Gates: ≥ 2 matching words, a shared material class, thumbnail ΔE₀₀ ≤ 20, no weathered or architectural assets unless asked. Atomic downloads, DirectX normals flipped, ARM split. ambientCG client removed (it never downloaded anything).
+- 2D `harness/materials/material_node_builder.py`: Blender-side builder reading the manifest at run time (no values pasted into code); sockets by name and type; colour-space names discovered; box projection + bump when there are no UVs; decal layers need a per-decal UV map. Tested against a strict fake `bpy`; live render test in `tests/harness/blender/test_live_materials.py`.
+- Orchestration: `harness/materials/builder.py`, stage `materials` (runs inside `analyze`, and alone with `--stage materials`). Removed: the fake SVBRDF engine (no weights; its cloud tier posted the photo to a non-existent model and ignored the answer; its "gates" injected noise), the hardware prober, `optical_material_math.py`, the procedural Voronoi micro-bump.
+
+Measured: synthetic scene: logo found (IoU 0.97 with ground truth, solid ink), grip classified as tile, broad highlights not taken as print, white balance under a strong cast changes body albedo by ΔE 1.1, roughness rises monotonically with highlight width. Nexus front view (511 px wide): backdrop WB gains (0.99, 1.01, 0.95); "NEXUS" logo extracted; handgrip gets a 32-px in-house tile; metal parts flat with texture requests written; lens front element treated as glass.
+
+**Still open for Stage 2:**
+- Run `pytest -m blender` (flat-lit plane renders within ΔE₀₀ ≤ 2).
+- The Nexus reference is too small for good tiles and logos (30-px tiles, 5-px letters). A higher-resolution source (or Nano Banana tiles) is the real fix.
+- Nexus component masks are still the loose hand-entered boxes (Stage 1 open item); several parts' measurements will move once real Gemini boxes exist.
+- Decal placement on the mesh (the `decal_<part>_<n>` UV maps) belongs to Stage 3 generation, as does running `apply_materials.py` after the model is built.
+- AI decal clean-up (glare removal) and "fill unseen side" prompts are not done; decals come straight from the photo.
+- `LabelTint` (multiply tint) is still used by the refine scripts (Stage 6 will move them to the albedo-normalised graph).
 
 ---
 

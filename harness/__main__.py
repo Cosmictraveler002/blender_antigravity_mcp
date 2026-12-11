@@ -49,9 +49,11 @@ def cmd_run(args):
     from harness.pipeline.stage_compare import run_comparison
     from harness.pipeline.stage_refine import run_refinement
     from harness.pipeline.stage_report import run_report
+    from harness.pipeline.stage_materials import run_materials
 
     stages = {
         "analyze": run_analysis,
+        "materials": run_materials,   # part of analyze; runnable alone
         "generate": run_generation,
         "capture": run_capture,
         "compare": run_comparison,
@@ -64,7 +66,7 @@ def cmd_run(args):
 
     if args.stage:
         if args.stage not in stages:
-            print(f"ERROR: Unknown stage '{args.stage}'. Valid: {', '.join(valid_stages)}")
+            print(f"ERROR: Unknown stage '{args.stage}'. Valid: {', '.join(valid_stages + ['materials'])}")
             sys.exit(1)
         stage_order = [args.stage]
 
@@ -163,7 +165,7 @@ def main():
     # run
     run_parser = subparsers.add_parser("run", help="Execute pipeline for a project")
     run_parser.add_argument("project", help="Project name (directory name under projects/)")
-    run_parser.add_argument("--stage", choices=STAGE_ORDER,
+    run_parser.add_argument("--stage", choices=list(STAGE_ORDER) + ["materials"],
                            help="Run only a specific stage (default: all)")
     run_parser.add_argument("--dry-run", action="store_true", help="Show what would run without executing")
     run_parser.add_argument("--continue-on-error", action="store_true", help="Don't stop on stage failure")

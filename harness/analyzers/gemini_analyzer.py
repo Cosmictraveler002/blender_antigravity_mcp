@@ -25,10 +25,20 @@ from typing import Dict, Any, Optional, List
 import cv2
 import numpy as np
 
-from harness.utils.optical_material_math import (
-    estimate_physical_roughness, estimate_physical_metallic
-)
+from harness.materials.photometry import estimate_metallic, estimate_roughness, specular_mask
 from harness.utils import gemini_client
+
+
+def _tier_estimates(crop_rgb: np.ndarray, crop_mask: np.ndarray):
+    """Roughness / metallic for one fallback tier, from the Stage 2 estimators."""
+    srgb = crop_rgb.astype(np.float64) / 255.0
+    m = crop_mask > 0
+    if m.sum() < 16:
+        m = np.ones(crop_mask.shape, dtype=bool)
+    spec = specular_mask(srgb, m)
+    r = estimate_roughness(srgb, m, spec)["roughness"]
+    mt = estimate_metallic(srgb, m, spec)["metallic"]
+    return round(float(r), 2), round(float(mt), 2)
 
 
 BOX_2D_SCHEMA = {
@@ -429,16 +439,11 @@ class GeminiVisionAnalyzer:
                         bright_mask = (lum >= np.percentile(lum, 60)) & (lum <= np.percentile(lum, 92))
                         if np.any(bright_mask):
                             med_rgb = np.median(fg_px[bright_mask], axis=0).astype(int)
-                    est_roughness = round(estimate_physical_roughness(crop_rgb=crop), 2)
-                    est_metallic = round(estimate_physical_metallic(crop_rgb=crop, category_hint=None), 2)
                 else:
                     med_rgb = np.median(fg_px, axis=0).astype(int)
-                    est_roughness = round(estimate_physical_roughness(crop_rgb=crop), 2)
-                    est_metallic = round(estimate_physical_metallic(crop_rgb=crop, category_hint=None), 2)
             else:
                 med_rgb = np.median(crop.reshape(-1, 3), axis=0).astype(int)
-                est_roughness = round(estimate_physical_roughness(crop_rgb=crop), 2)
-                est_metallic = round(estimate_physical_metallic(crop_rgb=crop, category_hint=None), 2)
+            est_roughness, est_metallic = _tier_estimates(crop, crop_thresh)
 
             hex_color = f"#{int(med_rgb[0]):02X}{int(med_rgb[1]):02X}{int(med_rgb[2]):02X}"
             display_name = name.replace("_", " ").title()

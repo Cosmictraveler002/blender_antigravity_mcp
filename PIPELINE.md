@@ -20,7 +20,7 @@ flowchart TD
         
         Stage1_2["Stage 1.2: Geometry Analyzer & Metric Snapping [SOLUTION 2]\n- 100-level radial elevation mesh\n- Sobel Gy gradient & radial curvature snapping\n- Writes geometry_analysis_annotated.png"]
         
-        Stage1_3["Stage 1.3: Color & SVBRDF Texture Engine [SOLUTION 1]\n- Ingests SNAPPED component crops\n- Decoupled Albedo, Roughness, Normal, Metallic\n- Quantitative statistical acceptance gates"]
+        Stage1_3["Stage 1.3 + Materials: photo-derived materials\n- Component masks, white balance\n- Seamless tiles, RGBA decals, BSDF values\n- material_manifest.json (schema 2)"]
         
         Stage1_4["Stage 1.4: Placement & Spatial Synthesis\n- Translates snapped 2D pixels to 3D Blender Units\n- Calculates per-component elevations & dimensions"]
         
@@ -48,7 +48,7 @@ flowchart TD
     subgraph Stage2["Stage 2: Modular 3D Synthesis & Packaging Art"]
         Stage2_1["Stage 2.1: Parametric 2D Graphic Synthesizer\n- 1:1 isometric UV aspect ratio canvas\n- Vector layout of typography, logos, decals\n- Bakes diffuse, roughness delta, normal maps"]
 
-        BlenderGen["Stage 2.2: Modular Blender Assembly\n- Constructs 3D geometry component-by-component\n- Ingests decoupled SVBRDF shader networks\n- Maps Stage 2.1 packaging textures to substrates"]
+        BlenderGen["Stage 2.2: Modular Blender Assembly\n- Constructs 3D geometry component-by-component\n- Applies material_manifest.json\n- Maps Stage 2.1 packaging textures to substrates"]
     end
 
     subgraph StageCapture["Stage Capture: Multi-Viewport 360°"]
@@ -238,68 +238,28 @@ Provides rotation- and scale-invariant validation of reconstructed silhouette ge
 
 ---
 
-### 2.5 Solution 1: Neural SVBRDF Intrinsic Decomposition & Quantitative Acceptance Gates
+### 2.5 Photo-Derived Materials (Stage 2)
 
-Replaces the legacy 4-angle Gabor forced `argmax` approximation. Material recovery uses single-image SVBRDF intrinsic decomposition based on a shared feature encoder with decoupled decoders under Cook-Torrance GGX microfacet rendering formulation:
-$$
-f_r(\mathbf{l}, \mathbf{v}) = \frac{D(\mathbf{h}, \alpha) F(\mathbf{v}, \mathbf{h}) G(\mathbf{l}, \mathbf{v}, \alpha)}{4 (\mathbf{n} \cdot \mathbf{l}) (\mathbf{n} \cdot \mathbf{v})} + \frac{\rho_d}{\pi}
-$$
+The earlier "neural SVBRDF" engine was removed: it had no trained weights, its
+cloud tier called a model that does not exist and discarded the answer, and
+its acceptance gates injected noise into maps to pass them. It is replaced by
+`harness/materials/` (see README, "Materials and textures"):
 
-#### 4-Map Decoupled Bundle
-- **Albedo Map ($A \in [0, 1]^3$):** Delit diffuse color with specular glare and shadows removed.
-- **Roughness Map ($R \in [0, 1]$):** Physical GGX microfacet parameter $\alpha$.
-- **Tangent Normal Map ($N \in [-1, 1]^3$):** OpenGL tangent-space normal vector with $\|\mathbf{n}\| = 1$.
-- **Metallic Mask ($M \in [0, 1]$):** Binary or continuous conductor segmentation mask.
-
-#### Quantitative Acceptance Thresholds & Quality Gates
-Every predicted map bundle is validated against statistical acceptance gates:
-
-1. **Roughness Variance Gate:**
-   $$\text{Var}(R) = \frac{1}{N}\sum_{i=1}^N (R_i - \bar{R})^2 \ge 0.005$$
-   If $\text{Var}(R) < 0.005$, flags as degenerate uniform roughness and injects procedural micro-facet perturbation:
-   $$R_{\text{final}}(x, y) = \text{clamp}\left(\bar{R} + \mathcal{N}_{\text{procedural}}(x, y) \cdot 0.08, \; 0.02, \; 0.98\right)$$
-
-2. **Normal Map Flatness Gate:**
-   $$\Phi(\mathbf{N}) = \frac{1}{N}\sum_{i=1}^N \mathbb{I}\left(\|\mathbf{N}_i - (0, 0, 1)\|_2 < 0.02\right) \le 0.98$$
-   If $\Phi(\mathbf{N}) > 0.98$ (more than 98% flat $[128, 128, 255]$ normals), triggers high-pass photographic Scharr frequency gradient recovery.
-
-3. **Albedo Specular Clipping Gate:**
-   $$\Gamma(A) = \frac{1}{N}\sum_{i=1}^N \mathbb{I}\left(Y(A_i) > 0.98\right) \le 0.05$$
-   If $\Gamma(A) > 0.05$, inpaints specular burn-in using a bilateral filter.
-
-4. **Composite SVBRDF Confidence Metric ($Q_{\text{SVBRDF}} \in [0.0, 1.0]$):**
-   $$Q_{\text{SVBRDF}} = 0.40 \cdot \min\left(1.0, \frac{\text{Var}(R)}{0.02}\right) + 0.40 \cdot (1.0 - \Phi(\mathbf{N})) + 0.20 \cdot (1.0 - \Gamma(A))$$
-   If $Q_{\text{SVBRDF}} < 0.50$, flags as low-confidence and blends with procedural fallback node graph.
-
-#### 2.5.1 Multi-Tier Execution Runtime & Hardware Cascade
-The SVBRDF decomposition engine (`SVBRDFEngine`) operates on a 3-tier runtime cascade with dynamic compute device discovery and zero-overhead fallback:
-
-1. **Tier 1 — Local Discrete GPU (PyTorch CUDA FP16 + Safetensors):**
-   - Active when PyTorch is installed, CUDA is available, and pre-trained weights exist at `harness/models/svbrdf/model_fp16.safetensors`.
-   - Executes half-precision forward pass under `torch.cuda.amp.autocast()` yielding $(B, 10, H, W)$ representations.
-   - On CUDA Out-Of-Memory (OOM) or architecture mismatch, automatically escalates to Tier 3.
-
-2. **Tier 2 — Cloud Inference REST API (HuggingFace Inference API / Replicate):**
-   - Gated by `HUGGINGFACE_API_TOKEN` (or `REPLICATE_API_TOKEN`).
-   - POSTs component crops as base64 JPEG to remote inference endpoints with a strict 10-second timeout.
-   - On network latency, timeout, or HTTP errors, seamlessly falls through to Tier 3.
-
-3. **Tier 3 — APU/CPU Optimized Photometric Intrinsic Decomposition Engine:**
-   - Active terminal fallback on non-discrete GPU architectures (e.g. AMD Ryzen APUs with Vega/RDNA integrated graphics, Intel Iris Xe, or pure CPU).
-   - **OpenCL 2.0 Offload:** Initialized via `cv2.ocl.setUseOpenCL(True)`, enabling GPU compute acceleration for `cv2.bilateralFilter`, `cv2.Scharr`, and `cv2.GaussianBlur` without discrete VRAM copy overhead (UMA zero-copy memory access).
-   - **Tiled Patch Inference with 2D Hann Window Blending:** For high-resolution image crops ($> 512 \times 512$), tiles into overlapping $256 \times 256$ patches with $128\text{px}$ overlap using a 2D Hann window taper:
-     $$w(x, y) = \sin^2\!\left(\frac{\pi x}{N}\right) \sin^2\!\left(\frac{\pi y}{N}\right)$$
-     Accumulates in normalized float32 buffers, eliminating boundary seam artifacts and staying within unified memory constraints.
-   - **Environment Override:** Set `SVBRDF_TIER_FORCE=tier_3_apu_cpu` to lock execution to Tier 3 regardless of environment.
-
-#### 2.5.2 PolyHaven Map Acceptance Validation & SVBRDF Registration
-All textures retrieved from external repositories (PolyHaven / ambientCG) pass through identical quantitative acceptance gates prior to scene integration:
-- Downloaded roughness maps are validated for micro-relief: $\text{Var}(R) \ge 0.005$. Degenerate flat maps trigger procedural perturbation.
-- Downloaded normal maps are validated for flatness: $\Phi(\mathbf{N}) \le 0.98$. Degenerate flat normal maps trigger photographic Scharr frequency gradient recovery from the diffuse albedo channel.
-- Downloaded diffuse maps are validated for specular clipping: $\Gamma(A) \le 0.05$. Specular burn-in is inpainted using bilateral color reconstruction.
-- Local SVBRDF map bundles can be directly registered via `PBRMaterialEngine.register_svbrdf_maps()`, allowing the pipeline to reuse high-confidence decomposed maps without redundant repository downloads.
-
----
+* **Photometry**: white balance from the backdrop in linear light (grey-card
+  override), albedo = median of diffuse pixels inside the component mask,
+  roughness from the highlight's half-maximum radius relative to the part
+  ($r$) and its contrast ($c$): $\rho = 0.06 + 1.5\,r + 0.25\,(1-c)$,
+  metallic from material words then highlight colour; each with a confidence.
+* **Surfaces**: base (flat or seamless tile) + decals. Tiles are made seamless
+  by a variance-preserving blend with a half-period shifted copy,
+  $T = \frac{w(I-\mu) + (1-w)(I_{shift}-\mu)}{\sqrt{w^2+(1-w)^2}} + \mu$, with
+  $w = \sin^2(\pi x/W)\sin^2(\pi y/H)$; albedo normalised as
+  $T \cdot \bar{a}_{target} / \bar{T}$ in linear light; OpenGL normals from a
+  high-pass height. Single-colour print is unmixed per pixel,
+  $c = \alpha\, ink + (1-\alpha)\, base$.
+* **Checks**: seam ΔE across the wrap ≤ max(2, 1.25 × interior); tile mean
+  within ΔE ≤ 1 of the target; external (AI / user) tiles gated on size,
+  colour and seams.
 
 ### 2.6 Solution 2: Metric Edge Snapping Algorithm (Coarse-to-Fine Fusion)
 
@@ -327,14 +287,14 @@ This prevents spurious structural regeneration loops when the reference photogra
 
 ---
 
-### 2.7 Blender Procedural Micro-Bump Shader Injection
-When an SVBRDF normal map is synthesized via classical photometric fallback (`normal_mode == "photometric_scharr_fallback"`), the shader generator injects a procedural micro-relief sub-graph to guarantee surface tactile roughness under path-traced lighting:
-1. `ShaderNodeTexVoronoi` (Object coordinates, 3D, F1 distance, Scale: $250.0$).
-2. `ShaderNodeBump` (Height input from Voronoi distance, Strength: $0.08$, Distance: $0.02$).
-3. Blended with the image normal map via `ShaderNodeVectorMath` (operation `ADD`) before connecting to Principled BSDF `Normal`.
-When `normal_mode == "valid_tangent"` (healthy physical normal maps), this procedural injection is bypassed.
+### 2.7 Blender Material Graph
 
----
+`material_node_builder.py` reads `material_manifest.json` inside Blender:
+base (flat colour or tile) → decal layers (Mix, factor = decal alpha, one UV
+map per decal) → Principled BSDF. Sockets are looked up by name and type;
+meshes without UVs use box projection and a Bump node from the height map.
+The old procedural Voronoi micro-bump (added whenever a normal map was
+"flat") is gone: no detail is invented that the photo didn't show.
 
 ### 2.8 Failure Modes & Graceful Degradation Architecture
 

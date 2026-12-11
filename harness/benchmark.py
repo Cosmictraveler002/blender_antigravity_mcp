@@ -13,6 +13,11 @@ Stage 1 section:
     when one exists (otherwise ``null``: no ground truth yet)
   - primary reference components: how many are localized, raw box overlap,
     unassigned fraction of the object
+
+Stage 2 section (photo only: no AI, no library, project outputs untouched):
+  - white balance method and gains
+  - per component: source, base kind, colour, confidences, roughness and how
+    it was estimated, tile size and seam, decals and their mode
 """
 
 import json
@@ -111,7 +116,75 @@ def stage1_measurements(project, work_dir: str) -> Dict[str, Any]:
     }
 
 
-def run_benchmark(project, out_dir: Optional[str] = None, stages=("stage1",)) -> Dict[str, Any]:
+def stage2_measurements(project, work_dir: str) -> Dict[str, Any]:
+    """
+    Materials on the primary reference, in ``work_dir`` (project outputs are
+    not touched). No AI and no library, so the numbers are reproducible:
+    they describe what the photo alone gives.
+    """
+    import types
+    from harness.analyzers.gemini_analyzer import GeminiVisionAnalyzer
+    from harness.materials.builder import build_materials
+    from harness.segmentation import build_component_masks, matte
+
+    specs = os.path.join(work_dir, "stage2", "specs")
+    os.makedirs(specs, exist_ok=True)
+    img = cv2.imread(project.reference_image, cv2.IMREAD_UNCHANGED)
+    rgb = img[:, :, :3] if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    res = matte(img)
+    cv2.imwrite(os.path.join(specs, "reference_rgba.png"), res.rgba(rgb))
+    spec = None
+    for fname in ("gemini_vision_analysis.json", "gemini_vision_analysis.fallback.json"):
+        p = os.path.join(project.specs_dir, fname)
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                spec = json.load(f)
+            break
+    if spec is None:
+        spec = GeminiVisionAnalyzer(api_key="")._generate_fallback_analysis(project.reference_image)
+    with open(os.path.join(specs, "gemini_vision_analysis.json"), "w", encoding="utf-8") as f:
+        json.dump(spec, f)
+    cdoc = build_component_masks(rgb, res.alpha, spec.get("components", []), output_dir=specs)
+    geom = {"overall_dimensions": {"bbox_pixels": list(res.bbox() or [0, 0, rgb.shape[1], rgb.shape[0]])},
+            "components": {c["component_id"]: {"mask": c.get("mask"), "category": c.get("category")}
+                           for c in cdoc["components"]}}
+    with open(os.path.join(specs, "geometry_design_doc.json"), "w", encoding="utf-8") as f:
+        json.dump(geom, f)
+    outputs = os.path.dirname(specs)
+    proj = types.SimpleNamespace(
+        name=project.name, object_type=project.object_type, reference_image=project.reference_image,
+        specs_dir=specs, outputs_dir=outputs, textures_dir=os.path.join(outputs, "textures"),
+        materials=dict(getattr(project, "materials", {}) or {}))
+    t0 = time.perf_counter()
+    man = build_materials(proj, settings={"texture_backend": "inhouse", "library": False})
+    secs = time.perf_counter() - t0
+    comps = {}
+    for cid, c in man["components"].items():
+        base = c.get("base", {})
+        comps[cid] = {
+            "source": c["source"], "base": base.get("kind"), "hex": c.get("hex"),
+            "albedo_confidence": c.get("confidence", {}).get("albedo"),
+            "roughness": c.get("roughness"),
+            "roughness_method": (c.get("estimates") or {}).get("roughness", {}).get("method"),
+            "metallic": c.get("metallic"), "texture_strength": base.get("texture_strength"),
+            "tile_px": base.get("tile_size_px"), "tile_seam": base.get("seam"),
+            "decals": [{"bbox_xywh": d["bbox_xywh"], "mode": d["mode"]} for d in c.get("decals", [])],
+            "glass_like": bool(c.get("glass_like")),
+        }
+    return {
+        "photometry": man["photometry"],
+        "components": comps,
+        "summary": {
+            "count": len(comps),
+            "tiles": sum(1 for c in comps.values() if c["base"] == "tile"),
+            "decals": sum(len(c["decals"]) for c in comps.values()),
+            "measured": sum(1 for c in comps.values() if (c["albedo_confidence"] or 0) > 0.1),
+            "seconds": round(secs, 2),
+        },
+    }
+
+
+def run_benchmark(project, out_dir: Optional[str] = None, stages=("stage1", "stage2")) -> Dict[str, Any]:
     out_dir = out_dir or project.reports_dir
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "benchmark.json")
@@ -124,6 +197,9 @@ def run_benchmark(project, out_dir: Optional[str] = None, stages=("stage1",)) ->
         if "stage1" in stages:
             report["stage1"] = {"measured_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                 **stage1_measurements(project, work)}
+        if "stage2" in stages:
+            report["stage2"] = {"measured_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                **stage2_measurements(project, work)}
     with open(path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     report["_path"] = path

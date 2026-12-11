@@ -12,25 +12,27 @@ import scipy.ndimage as ndi
 
 from harness.utils.color_math import (
     srgb_to_xyz, xyz_to_lab, rgb_to_lab, srgb_to_linear, rgb_to_hex,
-    compute_ciede2000 as compute_delta_e_2000,
 )
-from harness.utils.optical_material_math import (
-    estimate_physical_roughness, estimate_physical_metallic
-)
+from harness.materials.photometry import white_balance
+from harness.materials.surfaces import measure_and_split
 
 class ColorTextureAnalyzer:
     """
-    Advanced Color & Texture Profiler:
-    - Extracts position-agnostic colors using geometry-driven masked ROIs.
-    - CIE L*a*b* K-Means clustering for foreground palette.
-    - CIEDE2000 perceptual difference metric calculations.
-    - Multi-scale Gabor filter bank for grain angle & isotropy analysis.
-    - Specular highlight detection to avoid washed-out diffuse base colors.
-    - Full color histograms (20 bins) for structural material comparison.
-    - High-fidelity Blender Principled BSDF parameter synthesis.
+    Colour and texture profile of the reference, per component:
+
+    - Works on the Stage 1 component masks (not rectangles) and the matted
+      object alpha, after white balance (``harness.materials.photometry``).
+    - Albedo, roughness and metallic come from the same estimators the
+      materials stage uses, so both documents agree.
+    - ``principled_bsdf.base_color_rgba`` is **linear** (what Blender's
+      sockets expect); ``base_color_rgb`` stays display sRGB because the
+      comparator measures it against rendered (display) images.
+    - Palette: k-means in CIE Lab, k reduced to the number of distinct colours.
+    - Gabor / LBP descriptors describe the micro-texture (not used for roughness).
     """
 
-    def __init__(self, image_path: str, geometry_doc_path: Optional[str] = None):
+    def __init__(self, image_path: str, geometry_doc_path: Optional[str] = None,
+                 alpha_path: Optional[str] = None, materials_settings: Optional[Dict[str, Any]] = None):
         self.image_path = os.path.abspath(image_path)
         if not os.path.exists(self.image_path):
             raise FileNotFoundError(f"Image not found: {self.image_path}")
@@ -40,17 +42,30 @@ class ColorTextureAnalyzer:
         self.h, self.w, _ = self.img_rgb.shape
 
         self.geom_doc = None
+        self.geom_dir = None
         if geometry_doc_path and os.path.exists(geometry_doc_path):
             with open(geometry_doc_path, "r", encoding="utf-8") as f:
                 self.geom_doc = json.load(f)
+            self.geom_dir = os.path.dirname(os.path.abspath(geometry_doc_path))
+
+        self.alpha = None
+        if alpha_path and os.path.exists(alpha_path):
+            a = cv2.imread(alpha_path, cv2.IMREAD_UNCHANGED)
+            if a is not None and a.ndim == 3 and a.shape[2] == 4 and a.shape[:2] == (self.h, self.w):
+                self.alpha = a[:, :, 3].astype(np.float32) / 255.0
+        ms = materials_settings or {}
+        self.wb = white_balance(self.img_rgb, self.alpha, ms.get("grey_card"), ms.get("grey_card_reflectance"))
+        self.srgb_wb = self.wb["srgb"]
+        self.lin_wb = self.wb["linear"]
+        self.img_rgb_wb = (np.clip(self.srgb_wb, 0, 1) * 255 + 0.5).astype(np.uint8)
 
     def extract_dominant_palette(self, fg_mask: np.ndarray, k: int = 5) -> List[Dict[str, Any]]:
         """Performs K-Means clustering in CIE L*a*b* space on foreground pixels."""
-        rgb_norm = self.img_rgb.astype(np.float32) / 255.0
+        rgb_norm = self.img_rgb_wb.astype(np.float32) / 255.0
         mask_bool = fg_mask > 128
         fg_pixels = rgb_norm[mask_bool]
 
-        if len(fg_pixels) < k:
+        if len(fg_pixels) == 0:
             return []
 
         # Subsample for speed and uniformity
@@ -63,13 +78,18 @@ class ColorTextureAnalyzer:
         xyz = srgb_to_xyz(fg_sample)
         lab = xyz_to_lab(xyz)
 
+        # Fewer distinct colours than k (flat renders, posterised art) would
+        # leave empty clusters and break the bincount indexing.
+        k = int(max(1, min(k, len(np.unique(np.round(lab, 1), axis=0)))))
         kmeans = KMeans(n_clusters=k, random_state=42, n_init=5).fit(lab)
         cluster_labels = kmeans.labels_
-        counts = np.bincount(cluster_labels)
+        counts = np.bincount(cluster_labels, minlength=k)
         total_pts = len(fg_sample)
 
         palette = []
         for i in range(k):
+            if counts[i] == 0:
+                continue
             centroid_lab = kmeans.cluster_centers_[i]
             cluster_rgb = np.median(fg_sample[cluster_labels == i], axis=0)
             cluster_rgb = np.clip(cluster_rgb, 0.0, 1.0)
@@ -90,6 +110,8 @@ class ColorTextureAnalyzer:
             })
 
         palette = sorted(palette, key=lambda p: p["coverage_pct"], reverse=True)
+        for rank, p in enumerate(palette, 1):
+            p["rank"] = rank
         return palette
 
     def detect_specular_highlights(self, crop_rgb: np.ndarray) -> Tuple[np.ndarray, float]:
@@ -109,7 +131,6 @@ class ColorTextureAnalyzer:
         """
         if region_crop.size == 0 or region_crop.shape[0] < 8 or region_crop.shape[1] < 8:
             return {
-                "roughness_estimate": 0.5,
                 "texture_category": "UNKNOWN",
                 "gradient_energy": 0.0,
                 "lbp_entropy": 0.0,
@@ -152,13 +173,6 @@ class ColorTextureAnalyzer:
         is_isotropic = bool(isotropy >= 0.72 or energy < 0.004)
         grain_direction = None if is_isotropic else deg_map[max_idx]
 
-        # Physical micro-surface roughness estimation from specular gradient falloff and texture dispersion
-        roughness = estimate_physical_roughness(
-            crop_rgb=region_crop,
-            gradient_energy=energy,
-            lbp_entropy=entropy
-        )
-
         if energy > 0.015:
             cat = "GRAINED_OR_ROUGH"
         elif energy > 0.005:
@@ -167,7 +181,6 @@ class ColorTextureAnalyzer:
             cat = "SMOOTH_ISOTROPIC" if is_isotropic else "SMOOTH_SATIN"
 
         return {
-            "roughness_estimate": round(roughness, 2),
             "gradient_energy": round(energy, 4),
             "lbp_entropy": round(entropy, 2),
             "gabor_grain_direction_deg": grain_direction,
@@ -196,151 +209,110 @@ class ColorTextureAnalyzer:
             "b": [round(float(v), 5) for v in hist_b]
         }
 
+    def _component_mask(self, comp: Dict[str, Any]) -> Optional[np.ndarray]:
+        rel = comp.get("mask")
+        if not rel or not self.geom_dir:
+            return None
+        m = cv2.imread(os.path.join(self.geom_dir, rel), cv2.IMREAD_GRAYSCALE)
+        if m is None or m.shape != (self.h, self.w):
+            return None
+        return m > 127
+
+    @staticmethod
+    def make_spec(name: str, rgb, spec_cov: float, tex: Dict[str, Any], rough: float, metallic: float,
+                  notes: str, confidence: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+        rgb_tup = tuple(float(np.clip(c, 0, 1)) for c in rgb[:3])
+        lab = rgb_to_lab(rgb_tup)
+        lin_rgb = srgb_to_linear(rgb_tup)
+        return {
+            "material_name": name,
+            "dominant_color": {
+                "srgb_display": [round(c, 4) for c in rgb_tup],
+                "srgb_linear": [round(c, 4) for c in lin_rgb],
+                "hex": rgb_to_hex(rgb_tup),
+                "cie_lab": {"L": round(float(lab[0]), 1), "a": round(float(lab[1]), 1), "b": round(float(lab[2]), 1)},
+            },
+            "specular_coverage_pct": round(spec_cov * 100.0, 2),
+            "principled_bsdf": {
+                # Display sRGB, for comparisons against rendered images.
+                "base_color_rgb": [round(c, 4) for c in rgb_tup],
+                "base_color_srgb_linear": [round(c, 4) for c in lin_rgb],
+                # Linear: this is what goes into the Base Color socket.
+                "base_color_rgba": [round(c, 4) for c in lin_rgb] + [1.0],
+                "roughness": round(float(rough), 3),
+                "metallic": round(float(metallic), 3),
+            },
+            "confidence": confidence or {},
+            "surface_texture": tex,
+            "notes": notes,
+        }
+
     def analyze_component_materials_dynamic(self) -> Dict[str, Any]:
         """
-        Dynamically extracts color, reflectance, and texture for all components
-        using exact bounding boxes and regions from geometry_design_doc.json.
-        Completely object-agnostic.
+        Per-component colour and BSDF estimates from the Stage 1 masks.
+        Components without a mask keep the analysis hint, marked low confidence.
         """
-        def sample_clean_color(crop: np.ndarray, is_dark: bool = False, is_bright: bool = False) -> Tuple[np.ndarray, float]:
-            if crop.size == 0:
-                return np.array([0.5, 0.5, 0.5]), 0.0
-
-            spec_mask, spec_cov = self.detect_specular_highlights(crop)
-            non_spec = ~spec_mask
-
-            if is_dark:
-                mask = (crop[:, :, 0] < 90) & (crop[:, :, 1] < 90) & (crop[:, :, 2] < 90) & non_spec
-            elif is_bright:
-                gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-                mask = (gray > 135) & non_spec
-            else:
-                mask = non_spec
-
-            if np.any(mask):
-                clean_rgb = np.median(crop[mask], axis=0) / 255.0
-            else:
-                clean_rgb = np.median(crop.reshape(-1, 3), axis=0) / 255.0
-
-            return clean_rgb, spec_cov
-
-        def make_spec(name: str, rgb: np.ndarray, spec_cov: float, tex: Dict[str, Any], rough: float, metallic: float,
-                      subsurf: float, sheen: float, notes: str) -> Dict[str, Any]:
-            rgb_tup = (float(np.clip(rgb[0], 0, 1)), float(np.clip(rgb[1], 0, 1)), float(np.clip(rgb[2], 0, 1)))
-            lab = rgb_to_lab(rgb_tup)
-            lin_rgb = srgb_to_linear(rgb_tup)
-
-            return {
-                "material_name": name,
-                "dominant_color": {
-                    "srgb_display": [round(c, 3) for c in rgb_tup],
-                    "srgb_linear": [round(c, 3) for c in lin_rgb],
-                    "hex": rgb_to_hex(rgb_tup),
-                    "cie_lab": {
-                        "L": round(float(lab[0]), 1),
-                        "a": round(float(lab[1]), 1),
-                        "b": round(float(lab[2]), 1)
-                    }
-                },
-                "specular_coverage_pct": spec_cov,
-                "principled_bsdf": {
-                    "base_color_rgb": [round(c, 3) for c in rgb_tup],
-                    "base_color_srgb_linear": [round(c, 3) for c in lin_rgb],
-                    "base_color_rgba": [round(c, 3) for c in rgb_tup] + [1.0],
-                    "roughness": round(rough, 2),
-                    "metallic": round(metallic, 2),
-                    "specular_ior_level": round(0.50 + spec_cov * 0.005, 2),
-                    "sheen_weight": round(sheen, 2),
-                    "subsurface_weight": round(subsurf, 2)
-                },
-                "surface_texture": tex,
-                "notes": notes
-            }
-
         materials = {}
-        from harness.analyzers.svbrdf_analyzer import SVBRDFEngine
-        svbrdf_engine = SVBRDFEngine()
-
-        if self.geom_doc and "components" in self.geom_doc and len(self.geom_doc["components"]) > 0:
-            for cid, comp in self.geom_doc["components"].items():
-                bounds = comp.get("snapped_pixel_y_bounds")
-                bbox = comp.get("pixel_bbox")
-                if bounds:
-                    y1, y2 = bounds
-                    bx = bbox[0] if bbox else 0
-                    bw = bbox[2] if bbox else self.w
-                elif bbox:
-                    bx, by, bw, bh = bbox
-                    y1, y2 = by, by + bh
-                else:
-                    bx, bw, y1, y2 = 0, self.w, 0, self.h
-
-                x1 = max(0, min(self.w - 1, bx))
-                x2 = max(x1 + 1, min(self.w, bx + bw))
-                y1 = max(0, min(self.h - 1, y1))
-                y2 = max(y1 + 1, min(self.h, y2))
-
-                # Rule 2: internal erosion to prevent edge contamination
-                erosion = 3
-                crop_y1 = min(y2 - 1, y1 + erosion)
-                crop_y2 = max(crop_y1 + 1, y2 - erosion)
-                crop_x1 = min(x2 - 1, x1 + erosion)
-                crop_x2 = max(crop_x1 + 1, x2 - erosion)
-                crop = self.img_rgb[crop_y1:crop_y2, crop_x1:crop_x2]
-
-                rough_hint = comp.get("estimated_roughness", 0.50)
-                metal_hint = comp.get("estimated_metallic", 0.0)
-                disp_name = comp.get("display_name", cid).replace(" ", "") + "Material"
-
-                c_rgb, c_spec = sample_clean_color(crop)
-                c_tex = self.analyze_texture_and_gabor(crop)
-
-                # Objective physical estimators grounded in image reflections and category priors
-                cat = comp.get("category", "")
-                measured_rough = float(c_tex.get("roughness_estimate", rough_hint))
-                measured_metal = estimate_physical_metallic(crop, category_hint=cat, prior_hint=metal_hint)
-
-                # Execute SVBRDF engine intrinsic analysis
-                crop_bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR) if crop.size > 0 else np.zeros((32, 32, 3), dtype=np.uint8)
-                svbrdf_temp_dir = os.path.join(os.path.dirname(self.image_path), "..", "textures", cid)
+        comps = (self.geom_doc or {}).get("components") or {}
+        for cid, comp in comps.items():
+            disp_name = "".join(p.capitalize() for p in cid.split("_")) + "Material"
+            words = [cid, comp.get("category"), comp.get("semantic_role")]
+            mask = self._component_mask(comp)
+            if mask is None or mask.sum() < 64:
                 try:
-                    svbrdf_manifest = svbrdf_engine.decompose_crop(
-                        crop_bgr=crop_bgr,
-                        output_dir=svbrdf_temp_dir,
-                        component_id=cid,
-                        target_color_hex=comp.get("color_hex"),
-                        base_roughness_hint=measured_rough,
-                        base_metallic_hint=measured_metal,
-                        erosion_px=0  # Already eroded above
-                    )
-                except Exception as e:
-                    print(f"[ColorTextureAnalyzer] SVBRDF analysis fallback for {cid}: {e}")
-                    svbrdf_manifest = {"composite_confidence_q": 0.5, "decomposition_mode": "basic_fallback"}
+                    from harness.utils.color_math import hex_to_rgb
+                    rgb = hex_to_rgb(comp.get("color_hex") or "#808080")
+                except (ValueError, TypeError):
+                    rgb = (0.5, 0.5, 0.5)
+                materials[cid] = self.make_spec(
+                    disp_name, rgb, 0.0, {"texture_category": "UNKNOWN"},
+                    float(comp.get("estimated_roughness", 0.5)), float(comp.get("estimated_metallic", 0.0)),
+                    notes="no component mask: analysis hint, not measured",
+                    confidence={"albedo": 0.1, "roughness": 0.1, "metallic": 0.1})
+                continue
 
-                mat_spec = make_spec(
-                    disp_name, c_rgb, c_spec, c_tex,
-                    rough=measured_rough, metallic=measured_metal,
-                    subsurf=0.0, sheen=0.05,
-                    notes=comp.get("description", f"Procedural PBR material for {cid}")
-                )
-                mat_spec["color_histogram_lab"] = self.compute_lab_histogram(crop)
-                mat_spec["svbrdf_analysis"] = svbrdf_manifest
-                materials[cid] = mat_spec
-        else:
-            # Fallback to dominant palette
-            palette = self.extract_dominant_palette(np.ones((self.h, self.w), dtype=np.uint8) * 255, k=3)
-            for idx, p in enumerate(palette):
-                mid = f"palette_material_{idx}"
-                rgb = np.array(p["srgb"])
-                c_tex = {"coarse_roughness_score": 0.5, "fine_grain_contrast": 0.5, "perceived_texture_class": "smooth"}
-                mat_spec = make_spec(
-                    f"PaletteMat{idx}", rgb, 0.05, c_tex,
-                    rough=0.50, metallic=0.0, subsurf=0.0, sheen=0.0,
-                    notes=f"Auto-extracted dominant palette color {p['hex']}"
-                )
-                materials[mid] = mat_spec
+            meas, _split = measure_and_split(self.srgb_wb, self.lin_wb, mask, words,
+                                             roughness_prior=comp.get("estimated_roughness"),
+                                             metallic_prior=comp.get("estimated_metallic"),
+                                             object_mask=(self.alpha > 0.5) if self.alpha is not None else None)
+            ys, xs = np.nonzero(mask)
+            crop = self.img_rgb_wb[ys.min():ys.max() + 1, xs.min():xs.max() + 1].copy()
+            crop_mask = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            # Outside the mask: fill with the component's median so texture
+            # descriptors don't see the neighbouring parts.
+            crop[~crop_mask] = np.median(crop[crop_mask], axis=0).astype(np.uint8)
+            tex = self.analyze_texture_and_gabor(crop)
+            alb = meas["albedo"]
+            spec = self.make_spec(
+                disp_name, alb["albedo_srgb"], meas["specular_fraction"], tex,
+                meas["roughness"]["roughness"], meas["metallic"]["metallic"],
+                notes=comp.get("description", ""),
+                confidence={"albedo": alb["confidence"], "roughness": meas["roughness"]["confidence"],
+                            "metallic": meas["metallic"]["confidence"]})
+            spec["estimates"] = {"roughness": meas["roughness"], "metallic": meas["metallic"]}
+            pix = self.img_rgb_wb[mask & ~meas["_specular_mask"]]
+            spec["color_histogram_lab"] = self.compute_lab_histogram(pix.reshape(-1, 1, 3))
+            materials[cid] = spec
 
+        if not materials:
+            fg = self._foreground_mask()
+            for idx, p in enumerate(self.extract_dominant_palette(fg, k=3)):
+                materials[f"palette_material_{idx}"] = self.make_spec(
+                    f"PaletteMat{idx}", p["srgb"], 0.0, {"texture_category": "UNKNOWN"}, 0.5, 0.0,
+                    notes=f"Auto-extracted dominant palette color {p['hex']}",
+                    confidence={"albedo": 0.3, "roughness": 0.1, "metallic": 0.1})
         return materials
+
+    def _foreground_mask(self) -> np.ndarray:
+        if self.alpha is not None:
+            return (self.alpha > 0.5).astype(np.uint8) * 255
+        fg = np.zeros((self.h, self.w), dtype=np.uint8)
+        if self.geom_doc and "overall_dimensions" in self.geom_doc:
+            bx, by, bw, bh = self.geom_doc["overall_dimensions"]["bbox_pixels"]
+            fg[by:by + bh, bx:bx + bw] = 255
+        else:
+            fg[:] = 255
+        return fg
 
     def generate_palette_swatch_image(self, palette: List[Dict[str, Any]], materials: Dict[str, Any], output_path: str):
         """Generates visual color swatch & material parameter diagnostic image."""
@@ -382,15 +354,7 @@ class ColorTextureAnalyzer:
     def analyze(self, output_json_path: str = "color_texture_design_doc.json", output_vis_path: str = "color_texture_swatches.png") -> Dict[str, Any]:
         print(f"[ColorTextureAnalyzer] Analyzing color and texture for {self.image_path}...")
 
-        if self.geom_doc and "overall_dimensions" in self.geom_doc:
-            bbox = self.geom_doc["overall_dimensions"]["bbox_pixels"]
-            bx, by, bw, bh = bbox
-        else:
-            bx, by, bw, bh = (0, 0, self.w, self.h)
-
-        # Foreground mask
-        fg_mask = np.zeros((self.h, self.w), dtype=np.uint8)
-        fg_mask[by:by + bh, bx:bx + bw] = 255
+        fg_mask = self._foreground_mask()
 
         print("[ColorTextureAnalyzer] Extracting dominant palette via CIE Lab K-Means...")
         palette = self.extract_dominant_palette(fg_mask, k=5)
@@ -402,7 +366,10 @@ class ColorTextureAnalyzer:
             "meta": {
                 "source_image": os.path.basename(self.image_path),
                 "framework_version": __version__,
-                "geometry_doc_used": bool(self.geom_doc is not None)
+                "geometry_doc_used": bool(self.geom_doc is not None),
+                "alpha_used": self.alpha is not None,
+                "white_balance": {k: self.wb[k] for k in ("method", "gains", "exposure", "notes")},
+                "color_space_note": "base_color_rgba is linear (Blender socket); base_color_rgb is display sRGB",
             },
             "dominant_palette": palette,
             "component_materials": materials
@@ -426,5 +393,5 @@ if __name__ == "__main__":
     for k, m in doc["component_materials"].items():
         rgb = m["principled_bsdf"]["base_color_rgb"]
         rough = m["principled_bsdf"]["roughness"]
-        tex = m["surface_texture"]["texture_category"]
+        tex = m["surface_texture"].get("texture_category")
         print(f"{m['material_name']:<25}: RGB=({rgb[0]:.3f}, {rgb[1]:.3f}, {rgb[2]:.3f}) | Rough={rough} | Tex={tex}")

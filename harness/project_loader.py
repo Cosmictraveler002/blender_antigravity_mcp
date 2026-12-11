@@ -42,6 +42,8 @@ class ProjectDefinition:
     # Optional multi-view grid sheet and segmentation settings
     reference_sheet: Optional[ReferenceSheet] = None
     segmentation: Dict[str, Any] = field(default_factory=dict)
+    # Stage 2 material settings (see harness/materials/builder.py)
+    materials: Dict[str, Any] = field(default_factory=dict)
 
     # Override-able config
     convergence: Optional[ConvergenceConfig] = None
@@ -235,6 +237,7 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
         execution_mode=cfg.get("execution_mode", "socket_client"),
         reference_sheet=reference_sheet,
         segmentation=dict(cfg.get("segmentation") or {}),
+        materials=dict(cfg.get("materials") or {}),
         convergence=convergence,
         render=render,
         viewport=viewport,

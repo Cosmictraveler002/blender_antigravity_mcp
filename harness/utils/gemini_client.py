@@ -10,7 +10,8 @@ Minimal Gemini REST client shared by the analyzers and comparators.
   raises ``GeminiError``.
 
 Environment: ``GEMINI_API_KEY`` (or ``GOOGLE_API_KEY``); ``GEMINI_MODEL``
-overrides the default model; ``GEMINI_TIMEOUT`` (seconds).
+overrides the default model; ``GEMINI_TIMEOUT`` (seconds);
+``NANO_BANANA_MODEL`` overrides the image model used by ``generate_image``.
 """
 
 import base64
@@ -22,6 +23,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image"   # "Nano Banana"
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 
 # Keys the Gemini Schema object accepts (an OpenAPI subset).
@@ -39,6 +41,10 @@ def api_key() -> Optional[str]:
 
 def model_name(explicit: Optional[str] = None) -> str:
     return explicit or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+
+
+def image_model_name(explicit: Optional[str] = None) -> str:
+    return explicit or os.environ.get("NANO_BANANA_MODEL") or DEFAULT_IMAGE_MODEL
 
 
 def to_gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -66,6 +72,45 @@ def image_part(path: str) -> Dict[str, Any]:
     return {"inline_data": {"mime_type": mime, "data": data}}
 
 
+def _post(model: str, body: Dict[str, Any], key: str, timeout: float, retries: int,
+          _urlopen) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        f"{API_ROOT}/{model}:generateContent",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        method="POST",
+    )
+    last: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            with _urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            last = GeminiError(f"Gemini HTTP {e.code} for model {model}: {detail}")
+            if e.code not in (429, 500, 502, 503, 504):
+                raise last
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = GeminiError(f"Gemini request failed: {e}")
+        if attempt < retries:
+            time.sleep(2.0 * (attempt + 1))
+    raise last  # type: ignore[misc]
+
+
+def _first_candidate(data: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        cand = data["candidates"][0]
+        cand["content"]["parts"]
+        return cand
+    except (KeyError, IndexError, TypeError):
+        reason = (data.get("promptFeedback") or {}).get("blockReason") or data.get("error") or "no candidates"
+        raise GeminiError(f"Gemini returned no content ({reason})")
+
+
 def generate_json(
     prompt: str,
     image_paths: Sequence[str] = (),
@@ -91,42 +136,11 @@ def generate_json(
     gen_cfg: Dict[str, Any] = {"temperature": temperature, "responseMimeType": "application/json"}
     if schema:
         gen_cfg["responseSchema"] = to_gemini_schema(schema)
-    body = json.dumps({"contents": [{"parts": parts}], "generationConfig": gen_cfg}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{API_ROOT}/{model}:generateContent",
-        data=body,
-        headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        method="POST",
-    )
+    data = _post(model, {"contents": [{"parts": parts}], "generationConfig": gen_cfg},
+                 key, timeout, retries, _urlopen)
 
-    last: Optional[Exception] = None
-    for attempt in range(retries + 1):
-        try:
-            with _urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            break
-        except urllib.error.HTTPError as e:
-            detail = ""
-            try:
-                detail = e.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                pass
-            last = GeminiError(f"Gemini HTTP {e.code} for model {model}: {detail}")
-            if e.code not in (429, 500, 502, 503, 504):
-                raise last
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            last = GeminiError(f"Gemini request failed: {e}")
-        if attempt < retries:
-            time.sleep(2.0 * (attempt + 1))
-    else:
-        raise last  # type: ignore[misc]
-
-    try:
-        cand = data["candidates"][0]
-        text = "".join(p.get("text", "") for p in cand["content"]["parts"])
-    except (KeyError, IndexError, TypeError):
-        reason = (data.get("promptFeedback") or {}).get("blockReason") or data.get("error") or "no candidates"
-        raise GeminiError(f"Gemini returned no content ({reason})")
+    cand = _first_candidate(data)
+    text = "".join(p.get("text", "") for p in cand["content"]["parts"])
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
@@ -134,3 +148,44 @@ def generate_json(
     meta = {"model": model, "usage": data.get("usageMetadata", {}),
             "finish_reason": cand.get("finishReason")}
     return parsed, meta
+
+
+def generate_image(
+    prompt: str,
+    image_paths: Sequence[str] = (),
+    model: Optional[str] = None,
+    key: Optional[str] = None,
+    timeout: Optional[float] = None,
+    retries: int = 2,
+    _urlopen=urllib.request.urlopen,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """
+    Ask the Gemini image model ("Nano Banana") for one image. Input images go
+    after the prompt. Returns ``(image_bytes, meta)``; meta holds the model,
+    mime type, any text the model returned, and token usage.
+    """
+    key = key or api_key()
+    if not key:
+        raise GeminiError("No GEMINI_API_KEY or GOOGLE_API_KEY set")
+    model = image_model_name(model)
+    timeout = float(timeout or os.environ.get("GEMINI_TIMEOUT", "120"))
+
+    parts: List[Dict[str, Any]] = [{"text": prompt}] + [image_part(p) for p in image_paths]
+    body = {"contents": [{"parts": parts}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+    data = _post(model, body, key, timeout, retries, _urlopen)
+
+    cand = _first_candidate(data)
+    texts, image, mime = [], None, None
+    for p in cand["content"]["parts"]:
+        inline = p.get("inlineData") or p.get("inline_data")
+        if inline and image is None:
+            image = base64.b64decode(inline.get("data", ""))
+            mime = inline.get("mimeType") or inline.get("mime_type")
+        elif p.get("text"):
+            texts.append(p["text"])
+    if not image:
+        raise GeminiError(f"Gemini image model returned no image (finish: {cand.get('finishReason')})")
+    meta = {"model": model, "mime_type": mime, "text": " ".join(texts)[:500],
+            "usage": data.get("usageMetadata", {}), "finish_reason": cand.get("finishReason")}
+    return image, meta
