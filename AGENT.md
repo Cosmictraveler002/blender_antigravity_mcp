@@ -124,7 +124,19 @@ A host-side generate script that sends itself into Blender should do it with `ha
 * **Colour management.** Standard view transform (or `render.view_transform`), look None, exposure 0, gamma 1.
 * **Initial render.** `initial_render.png` from `generate.camera` in `project.yaml`, else the scene camera, else a front orthographic camera framed on the subjects.
 
-`project.yaml` switches (all optional): `generate: {apply_materials: true, color_management: true, render_initial: true, camera: Cam_Front}`. The stage fails if the render is missing, the view transform is wrong, or no object is tagged `subject`.
+`project.yaml` switches (all optional): `generate: {apply_materials: true, color_management: true, render_initial: true, camera: Cam_Front, reference_camera: true}`. By default `initial_render.png` comes from the camera matched to the primary reference image (see `reference_cameras` below).
+
+### Reference cameras (Stage 4)
+
+Capture renders every reference image's view with a camera that puts the model on the subject's box in that image, so Compare can overlay the masks. Give each view's direction in `project.yaml` (`primary` is `reference_image`, other names are the grid-sheet views):
+
+```yaml
+reference_cameras:
+  primary: {azimuth: 0, elevation: 0, ortho: true}
+  hero: {azimuth: 322, elevation: 16.5, lens: 52}   # with a lens: perspective
+```
+
+Azimuth 0 is the front (-Y), 90 the +X side, 180 the back; elevation 90 looks straight down. Rotational objects (bottle, can, jar, ...) get the elevation, and the focal length when measurable, estimated from the rim ellipses; anything else unconfigured defaults to a front orthographic view, with a warning. The stage fails if the render is missing, the view transform is wrong, or no object is tagged `subject`.
 
 ### How Project Scripts Must Read Configuration
 ```python

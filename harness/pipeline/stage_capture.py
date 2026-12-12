@@ -1,76 +1,72 @@
 """
-Stage: Multi-Viewport Capture & Analysis
-========================================
-Orchestrates rendering the active 3D model from 14 calibrated viewpoints,
-analyzing 360-degree coverage and silhouettes, and generating an annotated
-contact sheet montage.
+Stage 4: Capture
+================
+Renders the subjects (Stage 3 tags) from the orbit views and from one camera
+per reference image, then checks the capture itself:
+
+1. ``MultiViewportRenderer``: polled Blender job, exact framing, camera-aligned
+   sun, albedo pass for the reference views, scene state restored.
+2. ``ViewportAnalyzer``: fill and clipping per view, bilateral symmetry,
+   opposite-view sanity check.
+3. Contact sheet (orbit views) and reference sheet (reference vs render).
+
+Writes ``renders/viewports/viewport_manifest.json``,
+``reports/viewport_analysis_report.json``, ``reports/viewport_contact_sheet.png``
+and ``reports/reference_views_sheet.png``.
 """
 
 import os
-import json
-from typing import Dict, Any
+from typing import Any, Dict
 
-from harness.config import HarnessConfig, DEFAULT_CONFIG
-from harness.project_loader import ProjectDefinition
-from harness.capture.multi_viewport_renderer import MultiViewportRenderer
-from harness.capture.contact_sheet_generator import ContactSheetGenerator
 from harness.analyzers.viewport_analyzer import ViewportAnalyzer
+from harness.capture.contact_sheet_generator import ContactSheetGenerator
+from harness.capture.multi_viewport_renderer import MultiViewportRenderer
+from harness.config import DEFAULT_CONFIG, HarnessConfig
+from harness.project_loader import ProjectDefinition
 
 
-def run_capture(project: ProjectDefinition, config: HarnessConfig = DEFAULT_CONFIG) -> Dict[str, Any]:
-    """
-    Execute Viewport Capture Stage:
-      1. Renders 14 viewports via Blender socket.
-      2. Analyzes coverage, silhouettes, and cross-angle symmetry.
-      3. Compiles a 4x4 visual contact sheet montage.
-
-    Returns:
-        Structured stage report dictionary.
-    """
-    print(f"\n[Stage:Capture] Starting multi-viewport capture for '{project.name}'...")
+def run_capture(project: ProjectDefinition, config: HarnessConfig = DEFAULT_CONFIG, send=None) -> Dict[str, Any]:
+    print(f"\n[Stage:Capture] Starting capture for '{project.name}'...")
     os.makedirs(project.viewports_dir, exist_ok=True)
     os.makedirs(project.reports_dir, exist_ok=True)
 
-    # 1. Render all 14 viewports
-    renderer = MultiViewportRenderer(config=config)
-    manifest = renderer.capture_all(project)
+    manifest = MultiViewportRenderer(config=config, send=send).capture_all(project)
 
-    # 2. Run multi-angle silhouette and coverage analysis
-    print("[Stage:Capture] Running 360° silhouette and coverage analysis...")
-    analyzer = ViewportAnalyzer()
-    report_json_path = os.path.join(project.reports_dir, "viewport_analysis_report.json")
-    analysis_results = analyzer.analyze_all(manifest, output_report_path=report_json_path)
+    report_path = os.path.join(project.reports_dir, "viewport_analysis_report.json")
+    analysis = ViewportAnalyzer().analyze_all(manifest, output_report_path=report_path)
 
-    # 3. Assemble 4x4 Contact Sheet Montage
-    print("[Stage:Capture] Generating 4x4 visual contact sheet montage...")
-    contact_generator = ContactSheetGenerator()
-    contact_sheet_path = os.path.join(project.reports_dir, "viewport_contact_sheet.png")
-    contact_generator.generate(
-        viewport_manifest=manifest,
-        output_path=contact_sheet_path,
-        reference_image_path=project.reference_image,
-        project_name=project.name
-    )
+    sheets = ContactSheetGenerator()
+    contact = sheets.generate(manifest, os.path.join(project.reports_dir, "viewport_contact_sheet.png"),
+                              reference_image_path=project.reference_image, project_name=project.name,
+                              analysis=analysis)
+    ref_sheet = sheets.generate_reference_sheet(
+        manifest, os.path.join(project.reports_dir, "reference_views_sheet.png"))
 
-    captured = manifest.get("captured_count", 0)
-    total = manifest.get("total_viewports", 14)
-    health = analysis_results.get("overall_health_score", 0.0)
-    warnings = analysis_results.get("defect_warnings", [])
+    fr = analysis["framing"]
+    subjects = manifest.get("subjects") or {}
+    print("\n[Stage:Capture] Complete:")
+    print(f"  - Subjects:        {len(subjects.get('objects', []))} ({subjects.get('source')})")
+    print(f"  - Orbit views:     {manifest['captured_count']}/{manifest['total_viewports']}")
+    print(f"  - Reference views: {len(manifest['reference_cameras'])}")
+    if fr["fill_min"] is not None:
+        print(f"  - Fill range:      {fr['fill_min']:.0%}-{fr['fill_max']:.0%}, clipped: {fr['clipped_views'] or 'none'}")
+    for k, v in analysis["cross_viewport_metrics"].items():
+        print(f"  - {k}: {v:.1f}%")
+    for d in analysis["defect_warnings"]:
+        print(f"  - [{d['severity']}] {d['viewport']}: {d['issue']}")
+    print(f"  - Contact sheet:   {contact}")
+    if ref_sheet:
+        print(f"  - Reference sheet: {ref_sheet}")
 
-    print(f"\n[Stage:Capture] Complete:")
-    print(f"  - Viewports Captured: {captured}/{total}")
-    print(f"  - 360° Health Score:  {health:.1f}%")
-    print(f"  - Defect Warnings:    {len(warnings)}")
-    print(f"  - Contact Sheet:      {contact_sheet_path}")
-    print(f"  - Analysis Report:    {report_json_path}")
-
+    complete = manifest["captured_count"] == manifest["total_viewports"] and not manifest["state_changes"]
     return {
-        "status": "success" if captured == total else "partial",
-        "captured_count": captured,
-        "total_viewports": total,
+        "status": "success" if complete else "partial",
+        "captured_count": manifest["captured_count"],
+        "total_viewports": manifest["total_viewports"],
         "manifest": manifest,
-        "analysis": analysis_results,
-        "contact_sheet_path": contact_sheet_path,
-        "report_path": report_json_path,
-        "health_score": health
+        "analysis": analysis,
+        "contact_sheet_path": contact,
+        "reference_sheet_path": ref_sheet,
+        "report_path": report_path,
+        "health_score": analysis.get("overall_health_score"),
     }

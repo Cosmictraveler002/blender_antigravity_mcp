@@ -61,8 +61,10 @@ def run_report(project: ProjectDefinition, config: HarnessConfig) -> Dict[str, A
         report["stages_completed"].append("generate")
     if viewport_analysis:
         report["stages_completed"].append("capture")
-        health = viewport_analysis.get("overall_health_score", 0.0)
-        report["verdicts"]["viewport_capture"] = "PASS" if health >= 75.0 else "WARN"
+        health = viewport_analysis.get("overall_health_score")
+        report["verdicts"]["viewport_capture"] = (
+            "N/A" if health is None else ("PASS" if health >= 100.0 and not viewport_analysis.get("defect_warnings")
+                                          else "WARN"))
         report["summary"]["viewport_health_score"] = health
         report["summary"]["viewports_analyzed"] = viewport_analysis.get("analyzed_viewports", 0)
     if comparison:
@@ -146,16 +148,19 @@ def _write_markdown_report(path: str, report: Dict, project: ProjectDefinition,
     if viewport_analysis:
         lines.append("### Multi-Viewport 360° Quality Analysis")
         lines.append("")
-        health = viewport_analysis.get("overall_health_score", 0.0)
+        health = viewport_analysis.get("overall_health_score")
         analyzed_count = viewport_analysis.get("analyzed_viewports", 0)
-        lines.append(f"- **360° Health Score**: `{health:.1f}%`")
+        if health is not None:
+            lines.append(f"- **Views framed correctly** (not clipped, fill 35-85%): `{health:.1f}%`")
         lines.append(f"- **Viewports Analyzed**: `{analyzed_count}` angles")
 
         cross = viewport_analysis.get("cross_viewport_metrics", {})
-        if "lateral_symmetry_iou" in cross:
-            lines.append(f"- **Lateral Symmetry (Left vs Right IoU)**: `{cross['lateral_symmetry_iou']:.1f}%`")
-        if "anterior_posterior_iou" in cross:
-            lines.append(f"- **Anterior-Posterior Symmetry (Front vs Back IoU)**: `{cross['anterior_posterior_iou']:.1f}%`")
+        for key, val in cross.items():
+            if key.startswith("bilateral_symmetry_iou_"):
+                lines.append(f"- **Bilateral symmetry ({key.rsplit('_', 1)[1]} view, IoU with mirror)**: `{val:.1f}%`")
+            elif key.startswith("opposite_view_iou_"):
+                lines.append(f"- **Capture sanity ({key[len('opposite_view_iou_'):].replace('_', ' vs ')}, "
+                             f"should be ~100%)**: `{val:.1f}%`")
 
         # Check for contact sheet
         contact_sheet = os.path.join(project.reports_dir, "viewport_contact_sheet.png")
@@ -173,15 +178,15 @@ def _write_markdown_report(path: str, report: Dict, project: ProjectDefinition,
         if per_view:
             lines.extend([
                 "",
-                "| Viewport | Coverage | Aspect Ratio (H/W) | Clipped | Status |",
+                "| Viewport | Fill | Aspect Ratio (H/W) | Clipped | Status |",
                 "|:---|:---|:---|:---|:---|"
             ])
             for name, m in per_view.items():
                 if m.get("status") == "success":
-                    cov = f"{m.get('coverage_percentage', 0.0):.1f}%"
+                    cov = f"{m.get('fill', 0.0):.0%}"
                     ar = f"{m.get('aspect_ratio', 0.0):.2f}"
                     clipped = "Yes (Warning)" if m.get("is_clipped") else "No"
-                    status = "OK" if not m.get("is_clipped") else "Clipping"
+                    status = "OK" if m.get("framing_ok") else ("Clipping" if m.get("is_clipped") else "Fill")
                     lines.append(f"| `{name}` | {cov} | {ar} | {clipped} | {status} |")
                 else:
                     lines.append(f"| `{name}` | - | - | - | {m.get('status', 'N/A')} |")

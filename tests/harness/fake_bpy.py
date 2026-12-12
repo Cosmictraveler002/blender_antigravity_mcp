@@ -6,6 +6,7 @@ It is strict where mistakes are likely: unknown socket names raise KeyError,
 links must go output -> input, colour-space names are validated.
 """
 
+import os
 import types
 
 _SOCKETS = {
@@ -26,6 +27,7 @@ _SOCKETS = {
                       [("Result", "VALUE"), ("Result", "VECTOR"), ("Result", "RGBA")]),
     "ShaderNodeUVMap": ([], [("UV", "VECTOR")]),
     "ShaderNodeRGB": ([], [("Color", "RGBA")]),
+    "ShaderNodeEmission": ([("Color", "RGBA"), ("Strength", "VALUE")], [("Emission", "SHADER")]),
 }
 COLORSPACES = {"sRGB", "Non-Color", "Linear Rec.709", "Filmic Log"}
 
@@ -33,6 +35,7 @@ COLORSPACES = {"sRGB", "Non-Color", "Linear Rec.709", "Filmic Log"}
 class Socket:
     def __init__(self, node, name, type_, is_output):
         self.node, self.name, self.type, self.is_output = node, name, type_, is_output
+        self.identifier = name
         self.enabled = True
         self.default_value = (0.0, 0.0, 0.0, 1.0) if type_ == "RGBA" else (
             (1.0, 1.0, 1.0) if type_ == "VECTOR" else 0.0)
@@ -60,6 +63,8 @@ class Node:
         if bl_idname not in _SOCKETS:
             raise RuntimeError(f"fake bpy: unknown node type {bl_idname}")
         self.bl_idname = bl_idname
+        self.name = bl_idname
+        self.is_active_output = bl_idname == "ShaderNodeOutputMaterial"
         ins, outs = _SOCKETS[bl_idname]
         self.inputs = Sockets(Socket(self, n, t, False) for n, t in ins)
         self.outputs = Sockets(Socket(self, n, t, True) for n, t in outs)
@@ -91,8 +96,16 @@ class Node:
 class Nodes(list):
     def new(self, type):
         n = Node(type)
+        names = {x.name for x in self}
+        base, i = n.name, 1
+        while n.name in names:
+            n.name = f"{base}.{i:03d}"
+            i += 1
         self.append(n)
         return n
+
+    def remove(self, node):
+        list.remove(self, node)
 
 
 class Links(list):
@@ -103,14 +116,26 @@ class Links(list):
             raise RuntimeError(f"fake bpy: link to a hidden socket {from_socket.name} -> {to_socket.name}")
         link = types.SimpleNamespace(from_socket=from_socket, to_socket=to_socket,
                                      from_node=from_socket.node, to_node=to_socket.node)
+        for old in list(to_socket.links):
+            self.remove(old)
         to_socket.links = [link]
+        from_socket.links.append(link)
         self.append(link)
         return link
+
+    def remove(self, link):
+        if link in self:
+            list.remove(self, link)
+        if link in link.to_socket.links:
+            link.to_socket.links.remove(link)
+        if link in link.from_socket.links:
+            link.from_socket.links.remove(link)
 
 
 class Material:
     def __init__(self, name):
         self.name = name
+        self.diffuse_color = (0.8, 0.8, 0.8, 1.0)
         self.use_nodes = False
         self.node_tree = types.SimpleNamespace(nodes=Nodes(), links=Links())
 
@@ -237,6 +262,10 @@ class MeshObject(SceneObject):
         data = types.SimpleNamespace(materials=[], uv_layers=UVLayers(types.SimpleNamespace(name=n) for n in uv_maps))
         super().__init__(name, "MESH", data, dims, location, props, hide_render)
 
+    @property
+    def material_slots(self):
+        return [types.SimpleNamespace(material=m) for m in self.data.materials]
+
 
 class CameraData:
     def __init__(self, name):
@@ -245,6 +274,8 @@ class CameraData:
         self.sensor_fit = "AUTO"
         self.ortho_scale = 6.0
         self.lens = 50.0
+        self.sensor_width = 36.0
+        self.shift_x = self.shift_y = 0.0
         self.clip_start = 0.1
         self.clip_end = 100.0
 
@@ -296,10 +327,13 @@ class Scene:
         self.objects = []
         self.camera = None
         self.view_settings = ViewSettings()
+        self.name = "Scene"
         self.render = types.SimpleNamespace(
-            resolution_x=1600, resolution_y=900, pixel_aspect_x=1.0, pixel_aspect_y=1.0,
-            filepath="//project_render", engine="CYCLES",
-            image_settings=types.SimpleNamespace(file_format="JPEG", color_mode="RGB"))
+            resolution_x=1600, resolution_y=900, resolution_percentage=50, pixel_aspect_x=1.0, pixel_aspect_y=1.0,
+            filepath="//project_render", engine="CYCLES", film_transparent=False,
+            image_settings=types.SimpleNamespace(file_format="JPEG", color_mode="RGB", color_depth="16"))
+        self.cycles = types.SimpleNamespace(samples=256)
+        self.eevee = types.SimpleNamespace(taa_render_samples=64)
         self.collection = types.SimpleNamespace(objects=types.SimpleNamespace(link=self.link))
         self.renders = []   # (filepath, camera name, view transform) per render
 
@@ -309,17 +343,68 @@ class Scene:
             self._bpy.data.objects.append(obj)
 
 
-def make_scene_module(objects=(), orphans=()):
+class LightData:
+    def __init__(self, name, type_="POINT"):
+        self.name, self.type, self.energy = name, type_, 10.0
+
+
+class DataCollection(Named):
+    """bpy.data.<collection> with new/remove."""
+
+    def remove(self, item, **kw):
+        if item in self:
+            list.remove(self, item)
+
+
+class Timers:
+    """bpy.app.timers: registered functions are run by ``run_all`` (tests drive them)."""
+
+    def __init__(self):
+        self.pending = []
+
+    def register(self, fn, first_interval=0.0, **kw):
+        self.pending.append(fn)
+
+    def run_all(self, limit=10000):
+        n = 0
+        while self.pending and n < limit:
+            fn = self.pending.pop(0)
+            if fn() is not None:
+                self.pending.append(fn)
+            n += 1
+        return n
+
+
+def _append(coll, item):
+    coll.append(item)
+    return item
+
+
+def make_scene_module(objects=(), orphans=(), render_hook=None):
     """
     A bpy with one scene holding ``objects`` (``orphans`` exist only in
     bpy.data), cameras, colour management and a render operator that writes
     an empty file at ``scene.render.filepath``.
     """
     bpy = make_module()
-    bpy.data.objects = Named(lambda name, data=None: SceneObject(name, "MESH", data))
-    bpy.data.objects.new = lambda name, data: _new_object(bpy, name, data)
-    bpy.data.cameras = Named(CameraData)
+    bpy.data.objects = DataCollection(lambda name, data=None: SceneObject(name, "MESH", data))
+    bpy.data.objects.new = lambda name, data=None, object_data=None: _new_object(bpy, name, data or object_data)
+    bpy.data.cameras = DataCollection(CameraData)
+    bpy.data.lights = DataCollection(LightData)
+    bpy.data.lights.new = lambda name, type="POINT": _append(bpy.data.lights, LightData(name, type))
     scene = Scene(bpy)
+    bpy.data.scenes = DataCollection(lambda n: None)
+    bpy.data.scenes.append(scene)
+    _remove_obj = bpy.data.objects.remove
+
+    def remove_object(obj, **kw):
+        _remove_obj(obj)
+        if obj in scene.objects:
+            scene.objects.remove(obj)
+
+    bpy.data.objects.remove = remove_object
+    bpy.app.driver_namespace = {}
+    bpy.app.timers = Timers()
     for o in objects:
         scene.link(o)
     for o in orphans:
@@ -334,9 +419,12 @@ def make_scene_module(objects=(), orphans=()):
 
     def render(write_still=False, **kw):
         path = scene.render.filepath
+        if render_hook is not None:
+            render_hook(scene)
         scene.renders.append((path, scene.camera.name if scene.camera else None,
                               scene.view_settings.view_transform))
-        if write_still:
+        if write_still and not (render_hook is not None and os.path.isfile(path) and
+                                getattr(render_hook, "writes", False)):
             with open(path, "wb") as f:
                 f.write(b"PNG")
         return {"FINISHED"}
@@ -346,7 +434,8 @@ def make_scene_module(objects=(), orphans=()):
 
 
 def _new_object(bpy, name, data):
-    type_ = "CAMERA" if isinstance(data, CameraData) else ("EMPTY" if data is None else "MESH")
+    type_ = ("CAMERA" if isinstance(data, CameraData) else "LIGHT" if isinstance(data, LightData)
+             else "EMPTY" if data is None else "MESH")
     obj = SceneObject(name, type_, data)
     bpy.data.objects.append(obj)
     return obj

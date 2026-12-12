@@ -9,7 +9,8 @@ later stages rely on (see ``harness/blender/scene_contract.py``):
 * colour management is set to the project's view transform (Standard), look
   None, exposure 0;
 * ``material_manifest.json`` (Stage 2) is applied to the subjects;
-* ``initial_render.png`` is rendered from the reference camera.
+* ``initial_render.png`` is rendered from the camera matched to the primary
+  reference image (``harness/capture/views.py``), at the reference's aspect.
 
 Writes ``outputs/specs/scene_manifest.json`` (component -> objects ->
 materials, roles, camera, render) and fails when the render is missing, the
@@ -21,7 +22,8 @@ Settings (``project.yaml`` ``generate:``, all optional)::
       apply_materials: true     # false keeps the script's own materials
       color_management: true
       render_initial: true
-      camera: Cam_Front         # default: the scene camera, else a framed front ortho camera
+      camera: Cam_Front         # default: the camera matched to the reference image (Stage 4.4)
+      reference_camera: true    # false: scene camera, else a framed front ortho camera
 
 Scripts get the env contract (``ProjectDefinition.harness_env``) plus
 ``HARNESS_RUN_ID`` and ``HARNESS_RENDERS_INITIAL`` ("1" when the harness
@@ -33,7 +35,7 @@ import sys
 import json
 import subprocess
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from harness import __version__
 from harness.config import HarnessConfig
@@ -155,6 +157,7 @@ def run_generation(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
         "apply_materials": settings["apply_materials"],
         "material_manifest": harness_env["HARNESS_MATERIAL_MANIFEST"],
         "camera": settings["camera"],
+        "reference_camera": _primary_reference(project) if settings["reference_camera"] else None,
         "padding": settings["padding"],
         "render_path": render_path.replace("\\", "/") if settings["render_initial"] else None,
     }
@@ -187,7 +190,7 @@ def run_generation(project: ProjectDefinition, config: HarnessConfig) -> Dict[st
 def generate_settings(project: ProjectDefinition, config: HarnessConfig) -> Dict[str, Any]:
     """``project.yaml`` ``generate:`` settings with defaults (see module doc)."""
     g = dict(getattr(project, "generate", {}) or {})
-    unknown = set(g) - {"apply_materials", "color_management", "render_initial", "camera"}
+    unknown = set(g) - {"apply_materials", "color_management", "render_initial", "camera", "reference_camera"}
     if unknown:
         raise ValueError(f"project.yaml generate: unknown setting(s) {sorted(unknown)}")
     render = project.render or config.render
@@ -197,11 +200,23 @@ def generate_settings(project: ProjectDefinition, config: HarnessConfig) -> Dict
         "color_management": bool(g.get("color_management", True)),
         "render_initial": bool(g.get("render_initial", True)),
         "camera": g.get("camera") or None,
+        "reference_camera": bool(g.get("reference_camera", True)),
         "view_transform": render.view_transform or "Standard",
         "padding": float(viewport.padding_factor),
         # A Cycles still can take minutes; use the capture budget, not the short command timeout.
         "timeout": max(float(config.blender.timeout), float(viewport.timeout)),
     }
+
+
+def _primary_reference(project: ProjectDefinition) -> Optional[Dict[str, Any]]:
+    """Camera spec for the primary reference image (Stage 4.4), or None without Stage 1 masks."""
+    from harness.capture.views import resolve_reference_cameras
+    refs = resolve_reference_cameras(project)
+    spec = refs["cameras"].get("primary")
+    if spec is None:
+        return None
+    keys = ("azimuth", "elevation", "ortho", "lens", "target_box", "render_size", "source")
+    return {"name": "primary", **{k: spec[k] for k in keys}}
 
 
 def check_scene(summary: Dict[str, Any], settings: Dict[str, Any]) -> List[str]:

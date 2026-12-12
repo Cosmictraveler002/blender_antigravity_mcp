@@ -1,6 +1,6 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
-**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 implemented (live Blender render check to run on your machine); Stage 3 implemented and checked in Blender 5.2.1; Stage 4 next
+**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 implemented (live Blender render check to run on your machine); Stage 3 implemented and checked in Blender 5.2.1; Stage 4 implemented and checked in Blender 5.2.1; Stage 5 next
 **Branch:** `claude/repo-review-pipelines-4c1xoh` (based on `features`, which is now the main line; `main` is behind it)
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
@@ -201,6 +201,25 @@ Found by the live run and fixed:
 | 4.9 | Single source of truth for the view list (`harness/capture/views.py`); contact sheet shows real counts and status. |
 
 **Acceptance (Blender):** With test objects that are tall, wide, tiny (1 cm) and huge (200 m): zero clipped views, subject fill between 35% and 85% of the frame in every view; scene state identical before and after (diffed); a capture of 14 views at 64 spp finishes without a timeout.
+
+### Stage 4 status (implemented)
+
+- 4.9 `harness/capture/views.py`: the one view list (renderer, analyzer and contact sheet read it) and `OPPOSITE_PAIRS`.
+- 4.1 Subjects from the Stage 3 `harness_role` tags (backdrops hidden during capture); names only when nothing is tagged. Framing points are the evaluated mesh vertices (bounding box corners for other geometry), in world space.
+- 4.2 / 4.3 `harness/capture/camera_math.py` (plain Python, unit-tested, sent to Blender unchanged): ortho centred on the projected extent with `ortho_scale = max(w, h·aspect) · padding` and `sensor_fit = HORIZONTAL`; perspective aimed at the bbox centre at the smallest distance where every point fits (`d ≥ z + |x|·padding / tan(fov/2)`), clip planes from the nearest and farthest point. No minimum clamps. The camera basis has no gimbal case (right vector always horizontal).
+- 4.4 Reference cameras: direction from `project.yaml` `reference_cameras`, or for rotational types the rim-ellipse estimate (elevation within 0.5°, focal from the top/bottom ellipse difference within 5% on synthetic cylinders), else a front ortho default with a warning. Each camera is fitted so the subject covers the Stage 1 mask box (least squares on size; lateral move for ortho, lens shift for perspective) at the reference's aspect. Generate now renders `initial_render.png` from the primary reference camera.
+- 4.5 Camera-side sun (tilted 20° / 25° off the view axis so flat metal doesn't mirror it back), on for the lit pass only; `albedo_<view>.png` per reference view: base colour routed to an Emission shader under Standard / exposure 0, undone afterwards.
+- 4.6 Snapshot of camera, file path, format, colour mode and depth, film transparency, engine, samples, colour management, per-object `hide_render`, object list and material links; restored in a `finally` and diffed (`state_changes` in the manifest).
+- 4.7 The capture is a Blender timer job: start returns a job id at once, one render per step, the host polls status (short calls) within the capture timeout and cancels on timeout (the job restores the scene).
+- 4.8 Analyzer: fill and clipping per view from the alpha; `overall_health_score` = share of views framed correctly (measured, no weights); bilateral symmetry = IoU with the mirror about the projected centre (front, top); opposite-view IoU only as a capture sanity check (≥ 97%, else a HIGH defect "camera bug").
+- Contact sheet shows real counts and each view's fill / clipping; new `reference_views_sheet.png`: reference | matched render | albedo | mask overlay, with box error.
+
+Measured in Blender 5.2.1 (`tests/harness/blender/test_live_capture.py`): tall, wide, 1 cm and 200 m subjects with zero clipped views and every fill within 35–85% (and within 2% of the predicted fill), opposite views ≥ 97%, scene state identical before and after, 14 views at 64 spp through the polled job, reference alpha on the fitted box within 2% (ortho and perspective with lens shift, so the shift sign is right), albedo pass within ΔE₀₀ ≤ 2 of the flat albedo. Nexus (scratch copy): 50 tagged subjects, 14/14 views, fill 60–80%, none clipped, opposite views 100%, front bilateral symmetry 86%, 7 reference cameras from `project.yaml` with box errors 0.003–0.019, capture 116 s.
+
+**Still open for Stage 4:**
+- The Nexus `reference_cameras` come from its generator's hand-placed cameras; the AI-generated views aren't guaranteed to be consistent, so some overlay mismatch is the reference, not the model.
+- Rim estimation covers rotational objects only; other objects need `reference_cameras` in `project.yaml` (a general pose estimate would need the model, which belongs with Stage 6).
+- The albedo pass covers the reference views only; add orbit views if Compare needs them.
 
 ---
 

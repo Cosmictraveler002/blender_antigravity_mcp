@@ -10,6 +10,19 @@ reference_image: reference/front_view.png
 reference_sheet:
   path: reference/grid_sheet.png
   views: [hero, front, left, rear, top, bottom]
+# Camera direction for each reference image (Stage 4.4), taken from the
+# generator's matching cameras (scripts/generate_camera.py setup_cameras).
+# azimuth: 0 front (-Y), 90 the +X side, 180 back; elevation 90 = from above.
+# Views with a lens are perspective. The harness places each camera so the
+# model covers the subject's box in that image.
+reference_cameras:
+  primary: {azimuth: 0, elevation: 0, ortho: true}      # reference/front_view.png
+  front: {azimuth: 0, elevation: 0, ortho: true}
+  hero: {azimuth: 322, elevation: 16.5, lens: 52}
+  left: {azimuth: 90, elevation: 0, ortho: true}         # lens on the left, rear on the right
+  rear: {azimuth: 145.3, elevation: 14.7, lens: 52}      # rear three-quarter
+  top: {azimuth: 180, elevation: 90, ortho: true}        # lens towards the top of the image
+  bottom: {azimuth: 321.3, elevation: -22.2, lens: 50}   # low three-quarter
 blender_scripts:
   generate: scripts/generate_camera.py
   refine: scripts/refine_camera.py

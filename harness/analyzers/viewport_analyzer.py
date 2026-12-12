@@ -1,246 +1,169 @@
 """
-Viewport Analyzer
-=================
-Processes multi-viewport rendered images to analyze 360-degree coverage,
-silhouette integrity, cross-viewport symmetry, and geometry defects.
+Viewport Analyzer (Stage 4)
+===========================
+Measures the captured orbit views from their alpha (transparent film):
+
+* framing per view: clipped (subject touches the frame edge) and fill (the
+  subject's extent over the frame in its limiting dimension, ``max(w/W, h/H)``;
+  should lie in [0.35, 0.85]);
+* bilateral symmetry (4.8): IoU of a view's silhouette with its mirror image
+  about the vertical line through the projected subject centre (front and
+  top views), a property of the model;
+* capture sanity: IoU of opposite orthographic views after a left-right flip
+  (front/back, left/right). Any object gives about 100%; less means a camera
+  or framing bug, reported as a defect, never as model quality.
+
+``overall_health_score`` is the share of analysed views that pass the
+framing checks (a measured number, no weights). Metrics that can't be
+computed are left out.
 """
 
-import os
-import sys
 import json
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
-from typing import Dict, Any, List, Optional, Tuple
 from PIL import Image
+
+from harness.capture.views import OPPOSITE_PAIRS
+
+FILL_MIN, FILL_MAX = 0.35, 0.85
+OPPOSITE_MIN_IOU = 97.0
+SYMMETRY_VIEWS = ("front", "top")
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> Optional[float]:
+    union = np.logical_or(a, b).sum()
+    if union == 0:
+        return None
+    return float(np.logical_and(a, b).sum() / union * 100.0)
+
+
+def mirror_about(mask: np.ndarray, cx: float) -> np.ndarray:
+    """Mask mirrored about the vertical line x = cx (pixel centres at i + 0.5); outside pixels drop out."""
+    h, w = mask.shape
+    src = np.round(2.0 * cx - (np.arange(w) + 0.5) - 0.5).astype(int)
+    out = np.zeros_like(mask)
+    ok = (src >= 0) & (src < w)
+    out[:, ok] = mask[:, src[ok]]
+    return out
 
 
 class ViewportAnalyzer:
-    """Analyzes multi-viewport renders for coverage, silhouettes, symmetry, and defects."""
+    """Framing checks, bilateral symmetry and capture sanity for the orbit views."""
 
-    def __init__(self, background_tolerance: int = 15):
-        self.bg_tolerance = background_tolerance
+    def __init__(self, alpha_threshold: int = 128):
+        self.alpha_threshold = alpha_threshold
 
-    def analyze_all(
-        self,
-        viewport_manifest: Dict[str, Any],
-        output_report_path: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        Analyze all viewports described in manifest.
+    def mask_of(self, path: str) -> np.ndarray:
+        img = Image.open(path)
+        if img.mode != "RGBA":
+            raise ValueError(f"{os.path.basename(path)} has no alpha channel (film_transparent off?)")
+        return np.asarray(img)[:, :, 3] >= self.alpha_threshold
 
-        Args:
-            viewport_manifest: Dict containing list of viewport entries.
-            output_report_path: Optional path to save JSON report.
+    def view_metrics(self, mask: np.ndarray) -> Dict[str, Any]:
+        h, w = mask.shape
+        fg = int(mask.sum())
+        m: Dict[str, Any] = {"status": "success", "image_size": [w, h], "foreground_pixels": fg,
+                             "coverage_percentage": round(fg / float(w * h) * 100.0, 2)}
+        if fg == 0:
+            m.update({"status": "empty", "is_clipped": False, "fill": 0.0})
+            return m
+        ys, xs = np.where(mask)
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        fill = max(bw / float(w), bh / float(h))
+        clipped = bool(x0 == 0 or y0 == 0 or x1 == w - 1 or y1 == h - 1)
+        m.update({
+            "bbox": [x0, y0, bw, bh], "aspect_ratio": round(bh / float(bw), 3),
+            "fill": round(fill, 3), "is_clipped": clipped,
+            "framing_ok": bool(not clipped and FILL_MIN <= fill <= FILL_MAX),
+        })
+        return m
 
-        Returns:
-            Structured analysis report dictionary.
-        """
-        viewports = viewport_manifest.get("viewports", [])
-        per_view_results = {}
-        masks = {}
-
-        for vp in viewports:
-            name = vp.get("name")
-            img_path = vp.get("path") or vp.get("file_path")
-            if not img_path or not os.path.isfile(img_path):
-                per_view_results[name] = {"status": "missing"}
+    def analyze_all(self, viewport_manifest: Dict[str, Any],
+                    output_report_path: Optional[str] = None) -> Dict[str, Any]:
+        per_view: Dict[str, Any] = {}
+        masks: Dict[str, np.ndarray] = {}
+        entries = {v.get("name"): v for v in viewport_manifest.get("viewports", [])}
+        for name, vp in entries.items():
+            path = vp.get("path") or vp.get("file_path")
+            if not path or not os.path.isfile(path):
+                per_view[name] = {"status": "missing"}
                 continue
-
             try:
-                metrics, mask = self._analyze_single_image(img_path)
-                metrics["azimuth"] = vp.get("azimuth")
-                metrics["elevation"] = vp.get("elevation")
-                metrics["ortho"] = vp.get("ortho")
-                per_view_results[name] = metrics
-                masks[name] = mask
+                mask = self.mask_of(path)
             except Exception as e:
-                per_view_results[name] = {"status": "error", "message": str(e)}
+                per_view[name] = {"status": "error", "message": str(e)}
+                continue
+            m = self.view_metrics(mask)
+            m.update({k: vp.get(k) for k in ("azimuth", "elevation", "ortho")})
+            if vp.get("image_box"):
+                # Predicted (from geometry) vs measured fill: a check on the framing maths.
+                bx0, by0, bx1, by1 = vp["image_box"]
+                m["predicted_fill"] = round(max(bx1 - bx0, by1 - by0), 3)
+            per_view[name] = m
+            masks[name] = mask
 
-        # Cross-viewport comparisons
-        cross_view_metrics = self._compute_cross_viewport_metrics(per_view_results, masks)
+        cross: Dict[str, Any] = {}
+        for name in SYMMETRY_VIEWS:
+            vp = entries.get(name) or {}
+            if name in masks and vp.get("center_px"):
+                iou = _iou(masks[name], mirror_about(masks[name], float(vp["center_px"][0])))
+                if iou is not None:
+                    cross[f"bilateral_symmetry_iou_{name}"] = round(iou, 2)
+        for a, b in OPPOSITE_PAIRS:
+            if a in masks and b in masks and masks[a].shape == masks[b].shape:
+                iou = _iou(masks[a], np.fliplr(masks[b]))
+                if iou is not None:
+                    cross[f"opposite_view_iou_{a}_{b}"] = round(iou, 2)
 
-        # Defect detection & overall scoring
-        defect_warnings = self._detect_defects(per_view_results)
-        overall_score = self._compute_overall_health(per_view_results, cross_view_metrics, defect_warnings)
-
+        defects = self._defects(per_view, cross)
+        analysed = [m for m in per_view.values() if m.get("status") == "success"]
+        health = (100.0 * sum(1 for m in analysed if m.get("framing_ok")) / len(analysed)) if analysed else None
+        fills = [m["fill"] for m in analysed]
         report = {
-            "total_viewports": len(viewports),
-            "analyzed_viewports": len([v for v in per_view_results.values() if v.get("status") != "missing"]),
-            "overall_health_score": round(overall_score, 1),
-            "defect_warnings": defect_warnings,
-            "cross_viewport_metrics": cross_view_metrics,
-            "per_viewport_metrics": per_view_results
+            "total_viewports": len(entries),
+            "analyzed_viewports": len(analysed),
+            "overall_health_score": round(health, 1) if health is not None else None,
+            "framing": {
+                "clipped_views": [n for n, m in per_view.items() if m.get("is_clipped")],
+                "fill_min": round(min(fills), 3) if fills else None,
+                "fill_max": round(max(fills), 3) if fills else None,
+                "fill_limits": [FILL_MIN, FILL_MAX],
+            },
+            "defect_warnings": defects,
+            "cross_viewport_metrics": cross,
+            "per_viewport_metrics": per_view,
         }
-
         if output_report_path:
             os.makedirs(os.path.dirname(os.path.abspath(output_report_path)), exist_ok=True)
             with open(output_report_path, "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2)
             print(f"[ViewportAnalyzer] Report saved to: {output_report_path}")
-
         return report
 
-    def _analyze_single_image(self, image_path: str) -> Tuple[Dict[str, Any], np.ndarray]:
-        """Extract silhouette and compute spatial metrics for one image."""
-        img = Image.open(image_path)
-        w, h = img.size
-        arr = np.array(img)
-
-        # Extract binary foreground mask
-        has_transparency = arr.shape[2] == 4 and np.any(arr[:, :, 3] < 250)
-        if has_transparency:
-            # RGBA with genuine transparent pixels: Alpha > 15
-            alpha = arr[:, :, 3]
-            mask = alpha > 15
-        else:
-            # Solid background (RGB or opaque RGBA): Check difference from border background
-            corners = np.array([
-                arr[0, 0, :3], arr[0, -1, :3],
-                arr[-1, 0, :3], arr[-1, -1, :3],
-                arr[0, w // 2, :3], arr[-1, w // 2, :3]
-            ], dtype=np.float32)
-            bg_color = np.median(corners, axis=0)
-            diff = np.linalg.norm(arr[:, :, :3].astype(np.float32) - bg_color, axis=2)
-            mask = diff > self.bg_tolerance
-
-        total_pixels = w * h
-        fg_pixels = int(np.sum(mask))
-        coverage_pct = round((fg_pixels / total_pixels) * 100.0, 2)
-
-        metrics = {
-            "status": "success",
-            "image_size": [w, h],
-            "foreground_pixels": fg_pixels,
-            "coverage_percentage": coverage_pct,
-            "is_clipped": False,
-            "aspect_ratio": 1.0,
-            "bbox": [0, 0, 0, 0]
-        }
-
-        if fg_pixels > 0:
-            y_indices, x_indices = np.where(mask)
-            y_min, y_max = int(np.min(y_indices)), int(np.max(y_indices))
-            x_min, x_max = int(np.min(x_indices)), int(np.max(x_indices))
-            bbox_w = x_max - x_min + 1
-            bbox_h = y_max - y_min + 1
-
-            # Check clipping against edges (1px border)
-            is_clipped = bool(x_min <= 1 or y_min <= 1 or x_max >= w - 2 or y_max >= h - 2)
-            aspect_ratio = round(bbox_h / max(1, bbox_w), 3)
-
-            metrics.update({
-                "bbox": [x_min, y_min, bbox_w, bbox_h],
-                "bounding_width_px": bbox_w,
-                "bounding_height_px": bbox_h,
-                "aspect_ratio": aspect_ratio,
-                "is_clipped": is_clipped,
-                "framing_fill_factor": round((fg_pixels / max(1, bbox_w * bbox_h)) * 100.0, 1)
-            })
-
-        return metrics, mask
-
-    def _compute_cross_viewport_metrics(
-        self,
-        per_view: Dict[str, Any],
-        masks: Dict[str, np.ndarray]
-    ) -> Dict[str, Any]:
-        """Compute IoU symmetry and dimensional ratios across corresponding angles."""
-        cross = {}
-
-        # 1. Left vs Right Symmetry (flip right view horizontally)
-        if "left" in masks and "right" in masks:
-            m_left = masks["left"]
-            m_right = masks["right"]
-            if m_left.shape == m_right.shape and np.sum(m_left) > 0 and np.sum(m_right) > 0:
-                m_right_flipped = np.fliplr(m_right)
-                intersection = np.logical_and(m_left, m_right_flipped)
-                union = np.logical_or(m_left, m_right_flipped)
-                iou = float(np.sum(intersection) / max(1, np.sum(union)))
-                cross["lateral_symmetry_iou"] = round(iou * 100.0, 2)
-
-        # 2. Front vs Back Symmetry
-        if "front" in masks and "back" in masks:
-            m_front = masks["front"]
-            m_back = masks["back"]
-            if m_front.shape == m_back.shape and np.sum(m_front) > 0 and np.sum(m_back) > 0:
-                m_back_flipped = np.fliplr(m_back)
-                intersection = np.logical_and(m_front, m_back_flipped)
-                union = np.logical_or(m_front, m_back_flipped)
-                iou = float(np.sum(intersection) / max(1, np.sum(union)))
-                cross["anterior_posterior_iou"] = round(iou * 100.0, 2)
-
-        # 3. Top vs Bottom Area Ratio
-        top_res = per_view.get("top", {})
-        bot_res = per_view.get("bottom", {})
-        if top_res.get("status") == "success" and bot_res.get("status") == "success":
-            top_px = top_res.get("foreground_pixels", 0)
-            bot_px = bot_res.get("foreground_pixels", 0)
-            if bot_px > 0:
-                cross["top_to_bottom_area_ratio"] = round(top_px / bot_px, 3)
-
-        return cross
-
-    def _detect_defects(self, per_view: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Identify potential geometric issues from multi-angle metrics."""
-        warnings = []
-
+    def _defects(self, per_view: Dict[str, Any], cross: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out = []
         for name, m in per_view.items():
-            if m.get("status") != "success":
+            st = m.get("status")
+            if st in ("missing", "error", "empty"):
+                out.append({"severity": "HIGH", "viewport": name, "issue": f"view {st}" +
+                            (f": {m.get('message')}" if m.get("message") else ""),
+                            "recommendation": "check the capture job output and the subject tags"})
                 continue
-
-            # Clipped view detection
-            if m.get("is_clipped", False):
-                warnings.append({
-                    "severity": "MEDIUM",
-                    "viewport": name,
-                    "issue": "Model clipped at frame boundary",
-                    "recommendation": "Increase camera distance or ortho scale padding"
-                })
-
-            # Low coverage detection
-            cov = m.get("coverage_percentage", 0.0)
-            if cov < 2.0:
-                warnings.append({
-                    "severity": "HIGH",
-                    "viewport": name,
-                    "issue": f"Extremely low object visibility ({cov}%)",
-                    "recommendation": "Verify camera focus, target center, or object occlusion"
-                })
-
-        return warnings
-
-    def _compute_overall_health(
-        self,
-        per_view: Dict[str, Any],
-        cross: Dict[str, Any],
-        defects: List[Dict[str, Any]]
-    ) -> float:
-        """Aggregate health score between 0.0 and 100.0."""
-        valid_views = [m for m in per_view.values() if m.get("status") == "success"]
-        if not valid_views:
-            return 0.0
-
-        # Base score from successfully captured viewports
-        coverage_scores = []
-        for m in valid_views:
-            cov = m.get("coverage_percentage", 0.0)
-            # Optimal coverage is between 8% and 50%
-            if 8.0 <= cov <= 60.0:
-                score = 100.0
-            elif cov < 8.0:
-                score = max(20.0, (cov / 8.0) * 100.0)
-            else:
-                score = max(50.0, 100.0 - (cov - 60.0))
-            coverage_scores.append(score)
-
-        avg_coverage_health = float(np.mean(coverage_scores))
-
-        # Penalty for defects
-        penalty = 0.0
-        for d in defects:
-            if d.get("severity") == "HIGH":
-                penalty += 10.0
-            elif d.get("severity") == "MEDIUM":
-                penalty += 4.0
-
-        health = max(10.0, min(100.0, avg_coverage_health - penalty))
-        return health
+            if m.get("is_clipped"):
+                out.append({"severity": "HIGH", "viewport": name, "issue": "subject clipped at the frame edge",
+                            "recommendation": "framing bug: report it with viewport_manifest.json"})
+            elif not (FILL_MIN <= m.get("fill", 0.0) <= FILL_MAX):
+                out.append({"severity": "MEDIUM", "viewport": name,
+                            "issue": f"subject fills {m.get('fill', 0.0):.0%} of the frame "
+                                     f"(expected {FILL_MIN:.0%}-{FILL_MAX:.0%})",
+                            "recommendation": "check viewport_capture.padding_factor"})
+        for key, iou in cross.items():
+            if key.startswith("opposite_view_iou_") and iou < OPPOSITE_MIN_IOU:
+                pair = key[len("opposite_view_iou_"):]
+                out.append({"severity": "HIGH", "viewport": pair,
+                            "issue": f"opposite ortho views disagree (IoU {iou:.1f}% < {OPPOSITE_MIN_IOU:.0f}%)",
+                            "recommendation": "capture sanity check failed: camera placement bug, not a model issue"})
+        return out

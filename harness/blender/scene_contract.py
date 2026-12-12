@@ -22,10 +22,11 @@ stages read a known scene instead of guessing:
      subjects with the Stage 2 builder. Subjects are matched to components by
      their ``component_id`` property, else by name; the match is written back
      as ``component_id`` so later stages don't match again.
-   * **Camera.** ``generate.camera`` from ``project.yaml``, else the scene
-     camera, else a front orthographic camera framed on the evaluated subject
-     bounding box. (Stage 4.4 replaces this with a camera estimated from the
-     reference.)
+   * **Camera.** ``generate.camera`` from ``project.yaml``, else the camera
+     matched to the primary reference image (Stage 4.4: direction from
+     ``reference_cameras`` or the rim estimate, placed so the subjects cover
+     the reference mask's box; rendered at the reference's aspect), else the
+     scene camera, else a front orthographic camera framed on the subjects.
    * **Render.** ``initial_render.png`` (PNG, RGBA), with the scene's file
      path, format and camera restored afterwards.
 
@@ -143,6 +144,17 @@ def _sc_world_bbox(objs):
         return None
     return lo, hi
 
+def _sc_camera_object(scene, name):
+    obj = bpy.data.objects.get(name)
+    if obj is None or obj.type != "CAMERA":
+        data = bpy.data.cameras.new(name)
+        obj = bpy.data.objects.new(name, data)
+        scene.collection.objects.link(obj)
+    elif obj.name not in {o.name for o in scene.objects}:
+        scene.collection.objects.link(obj)     # left over in another scene
+    obj["harness_role"] = "camera"
+    return obj
+
 def harness_front_camera(scene, subjects, padding, name="HarnessReferenceCamera"):
     box = _sc_world_bbox(subjects)
     if box is None:
@@ -153,13 +165,7 @@ def harness_front_camera(scene, subjects, padding, name="HarnessReferenceCamera"
     aspect = (r.resolution_x * r.pixel_aspect_x) / max(1e-9, r.resolution_y * r.pixel_aspect_y)
     size = max(w, h * aspect, 1e-6) * padding
     reach = max(w, d, h, 1e-6)
-    obj = bpy.data.objects.get(name)
-    if obj is None or obj.type != "CAMERA":
-        data = bpy.data.cameras.new(name)
-        obj = bpy.data.objects.new(name, data)
-        scene.collection.objects.link(obj)
-    elif obj.name not in {o.name for o in scene.objects}:
-        scene.collection.objects.link(obj)     # left over in another scene
+    obj = _sc_camera_object(scene, name)
     cam = obj.data
     cam.type = "ORTHO"
     cam.sensor_fit = "HORIZONTAL"
@@ -169,13 +175,24 @@ def harness_front_camera(scene, subjects, padding, name="HarnessReferenceCamera"
     # Looking along +Y (front view, Blender's -Y side), +Z up.
     obj.location = ((lo[0] + hi[0]) / 2, lo[1] - reach, (lo[2] + hi[2]) / 2)
     obj.rotation_euler = (math.pi / 2, 0.0, 0.0)
-    obj["harness_role"] = "camera"
     return obj, {"bbox_min": lo, "bbox_max": hi, "ortho_scale": size}
 
-def harness_render_still(scene, camera, path):
+def harness_matched_camera(scene, subjects, spec, name="HarnessReferenceCamera"):
+    """Camera placing the subjects on the reference image's mask box (Stage 4.4)."""
+    c = harness_reference_camera(harness_subject_points(scene, subjects), spec)
+    obj = _sc_camera_object(scene, name)
+    harness_apply_camera(obj, c)
+    obj["harness_reference_view"] = spec.get("name", "primary")
+    return obj, {"view": spec.get("name", "primary"), "azimuth": spec["azimuth"], "elevation": spec["elevation"],
+                 "box_error": c["box_error"], "reference_source": spec.get("source")}
+
+def harness_render_still(scene, camera, path, size=None):
     r = scene.render
     saved = (r.filepath, r.image_settings.file_format, r.image_settings.color_mode, scene.camera)
+    saved_size = (r.resolution_x, r.resolution_y, r.resolution_percentage)
     try:
+        if size:
+            r.resolution_x, r.resolution_y, r.resolution_percentage = int(size[0]), int(size[1]), 100
         r.filepath = path
         r.image_settings.file_format = "PNG"
         r.image_settings.color_mode = "RGBA"
@@ -183,6 +200,7 @@ def harness_render_still(scene, camera, path):
         bpy.ops.render.render(write_still=True)
     finally:
         r.filepath, r.image_settings.file_format, r.image_settings.color_mode, scene.camera = saved
+        r.resolution_x, r.resolution_y, r.resolution_percentage = saved_size
     return os.path.isfile(path)
 
 def harness_finalize_scene(opts):
@@ -230,11 +248,17 @@ def harness_finalize_scene(opts):
     summary["unmatched_subjects"] = unmatched
 
     cam_name = opts.get("camera")
+    ref = opts.get("reference_camera")
+    size = None
     if cam_name:
         cam = bpy.data.objects.get(cam_name)
         if cam is None or cam.type != "CAMERA":
             raise ValueError(f"generate.camera '{cam_name}' is not a camera in the scene")
         camera, cam_info = cam, {"source": "project_yaml"}
+    elif ref and subjects:
+        camera, cam_info = harness_matched_camera(scene, subjects, ref)
+        cam_info["source"] = "reference"
+        size = ref["render_size"]
     elif scene.camera is not None:
         camera, cam_info = scene.camera, {"source": "scene"}
     else:
@@ -244,9 +268,10 @@ def harness_finalize_scene(opts):
     summary["camera"] = cam_info
 
     if opts.get("render_path"):
-        ok = harness_render_still(scene, camera, opts["render_path"])
+        ok = harness_render_still(scene, camera, opts["render_path"], size)
         summary["render"] = {"path": opts["render_path"], "written": ok,
-                             "resolution": [scene.render.resolution_x, scene.render.resolution_y],
+                             "resolution": list(size) if size else [scene.render.resolution_x,
+                                                                    scene.render.resolution_y],
                              "engine": scene.render.engine}
     summary["view_transform"] = scene.view_settings.view_transform
     print("__GENERATE__" + json.dumps(summary))
@@ -263,7 +288,8 @@ def finalize_code(options: Dict[str, Any]) -> str:
     """bpy code that tags, sets colour management, applies materials and renders (see module doc)."""
     if not options.get("run_id"):
         raise ValueError("finalize_code needs options['run_id']")
-    return (BLENDER_COMPAT_SNIPPET + APPLIER_CODE + CONTRACT_CODE
+    from harness.capture.blender_code import capture_library_code
+    return (capture_library_code() + APPLIER_CODE + CONTRACT_CODE
             + f"\nharness_finalize_scene(json.loads({json.dumps(json.dumps(options))}))\n")
 
 

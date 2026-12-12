@@ -35,11 +35,14 @@ Blender-MCP/
 │   │   ├── stage_compare.py           # Stage 3: Render vs reference multi-modal comparison
 │   │   ├── stage_refine.py            # Stage 4: Closed-loop parameter correction
 │   │   └── stage_report.py            # Stage 5: Diagnostics, verdicts & summary docs
-│   ├── capture/                       # Multi-Viewport 360° Capture Engine
-│   │   ├── multi_viewport_renderer.py # 14-camera orbit controller & socket bridge
-│   │   ├── contact_sheet_generator.py # 4x4 visual montage builder (PIL)
-│   │   └── blender_scripts/           # Inside-Blender bpy camera scripts
-│   │       └── multi_viewport_render.py
+│   ├── capture/                       # Stage 4 capture
+│   │   ├── views.py                   # The orbit view list + reference cameras (rim estimate)
+│   │   ├── camera_math.py             # Framing / reference fitting (plain Python, also sent to Blender)
+│   │   ├── blender_code.py            # Polled capture job: start / status / cancel
+│   │   ├── multi_viewport_renderer.py # Orbit + reference + albedo renders, viewport_manifest.json
+│   │   ├── contact_sheet_generator.py # Contact sheet and reference-vs-render sheet
+│   │   └── blender_scripts/
+│   │       └── capture_job.py         # Blender-side job (code fragment)
 │   ├── analyzers/                     # Vision & Profiling Modules
 │   │   ├── gemini_analyzer.py         # Multi-modal semantic & typography extraction
 │   │   ├── geometry_analyzer.py       # Radial profile mesh, aspect ratios, landmarks

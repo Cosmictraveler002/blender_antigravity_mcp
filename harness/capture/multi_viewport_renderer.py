@@ -1,155 +1,110 @@
 """
-Multi-Viewport Renderer
-=======================
-Orchestrates capturing 14 calibrated camera angles of the active 3D model
-inside Blender via the socket bridge.
+Multi-Viewport Renderer (Stage 4)
+=================================
+Renders the orbit views (``harness/capture/views.py``) and the reference
+views (one camera per reference image, 4.4) of the subjects in the open
+Blender scene, through the polled capture job (``blender_code.py``).
+
+Per reference view it writes ``reference_<view>.png`` (lit, transparent
+background) and ``albedo_<view>.png`` (base colour as emission under the
+Standard transform: the render's albedo for colour checks, 4.5).
+
+Writes ``viewport_manifest.json`` with what was actually rendered: one entry
+per file, with its camera, the subject's predicted image box and the
+projected centre (for the symmetry metric), plus the subject set and any
+scene settings that failed to restore.
 """
 
-import os
-import sys
 import json
-from typing import Dict, Any, Optional, List
+import os
+from typing import Any, Dict, List, Optional
 
-from harness.config import DEFAULT_CONFIG, HarnessConfig, ViewportCaptureConfig
+from harness.capture.blender_code import run_capture_job
+from harness.capture.views import VIEWS, resolve_reference_cameras
+from harness.config import DEFAULT_CONFIG, HarnessConfig
 from harness.project_loader import ProjectDefinition
-from harness.blender.client import send_blender_code, is_error
+
+MANIFEST_SCHEMA = 2
 
 
 class MultiViewportRenderer:
-    """Orchestrates 360-degree multi-angle render capture in Blender."""
+    """Captures orbit and reference views in Blender."""
 
-    VIEWPORT_CONFIGS = [
-        {"name": "front",          "azimuth": 0,   "elevation": 0,   "ortho": True},
-        {"name": "back",           "azimuth": 180, "elevation": 0,   "ortho": True},
-        {"name": "left",           "azimuth": 270, "elevation": 0,   "ortho": True},
-        {"name": "right",          "azimuth": 90,  "elevation": 0,   "ortho": True},
-        {"name": "top",            "azimuth": 0,   "elevation": 90,  "ortho": True},
-        {"name": "bottom",         "azimuth": 0,   "elevation": -90, "ortho": True},
-        {"name": "front_left_45",  "azimuth": 315, "elevation": 30,  "ortho": False},
-        {"name": "front_right_45", "azimuth": 45,  "elevation": 30,  "ortho": False},
-        {"name": "back_left_45",   "azimuth": 225, "elevation": 30,  "ortho": False},
-        {"name": "back_right_45",  "azimuth": 135, "elevation": 30,  "ortho": False},
-        {"name": "high_front",     "azimuth": 0,   "elevation": 60,  "ortho": False},
-        {"name": "high_back",      "azimuth": 180, "elevation": 60,  "ortho": False},
-        {"name": "low_front",      "azimuth": 0,   "elevation": -15, "ortho": False},
-        {"name": "low_back",       "azimuth": 180, "elevation": -15, "ortho": False},
-    ]
-
-    def __init__(self, config: Optional[HarnessConfig] = None):
+    def __init__(self, config: Optional[HarnessConfig] = None, send=None):
         self.config = config or DEFAULT_CONFIG
+        self._send = send           # tests inject a fake Blender here
 
-    def capture_all(self, project: ProjectDefinition, quality: str = "high", filter_views: str = "all") -> Dict[str, Any]:
-        """
-        Executes multi-viewport capture for the given project.
-        Renders 14 viewports to `project.viewports_dir`.
-        
-        Args:
-            project: The project definition.
-            quality: 'fast' or 'high' for adaptive sampling.
-            filter_views: 'all' or 'primary_ortho'.
-
-        Returns:
-            Dict containing manifest of rendered files, metadata, and status.
-        """
-        os.makedirs(project.viewports_dir, exist_ok=True)
-
-        # Determine viewport render settings
-        vp_cfg = project.viewport or self.config.viewport
-        render_cfg = project.render or self.config.render
-
-        base_res = render_cfg.resolution
-        scale = vp_cfg.resolution_scale
-        vp_res_x = max(256, int(base_res[0] * scale))
-        vp_res_y = max(256, int(base_res[1] * scale))
-        samples = vp_cfg.samples
-        padding = vp_cfg.padding_factor
-        dist_factor = vp_cfg.camera_distance_factor
-
-        print(f"[MultiViewportRenderer] Target Output: {project.viewports_dir}")
-        print(f"[MultiViewportRenderer] Resolution: {vp_res_x}x{vp_res_y} (scale: {scale}) | Samples: {samples}")
-
-        # Read blender capture script template
-        script_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "blender_scripts",
-            "multi_viewport_render.py"
-        )
-        if not os.path.isfile(script_path):
-            raise FileNotFoundError(f"Blender viewport script not found: {script_path}")
-
-        with open(script_path, "r", encoding="utf-8") as f:
-            script_code = f.read()
-
-        params = {
+    def build_params(self, project: ProjectDefinition, filter_views: str = "all",
+                     reference: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        vp = project.viewport or self.config.viewport
+        render = project.render or self.config.render
+        w = max(256, int(render.resolution[0] * vp.resolution_scale))
+        h = max(256, int(render.resolution[1] * vp.resolution_scale))
+        views: List[Dict[str, Any]] = [dict(v) for v in VIEWS]
+        if filter_views == "primary_ortho":
+            views = [v for v in views if v["ortho"]]
+        elif filter_views == "none":
+            views = []
+        if reference is None:
+            reference = resolve_reference_cameras(project)["cameras"]
+        ref = {name: {k: spec[k] for k in ("azimuth", "elevation", "ortho", "lens", "target_box", "render_size")}
+               for name, spec in reference.items()}
+        return {
             "output_dir": project.viewports_dir.replace("\\", "/"),
-            "resolution_x": vp_res_x,
-            "resolution_y": vp_res_y,
-            "quality": quality,
-            "samples_fast": max(8, samples // 4),
-            "samples_high": samples,
-            "padding_factor": padding,
-            "camera_distance_factor": dist_factor,
-            "filter_views": filter_views,
-            "viewports": self.VIEWPORT_CONFIGS
+            "resolution": [w, h],
+            "samples": int(vp.samples),
+            "padding": float(vp.padding_factor),
+            "views": views,
+            "reference": ref,
+            "albedo_pass": True,
         }
 
-        # Build injection wrapper
-        params_json_str = json.dumps(params)
-        exec_payload = f"""
-{script_code}
+    def capture_all(self, project: ProjectDefinition, quality: str = "high",
+                    filter_views: str = "all") -> Dict[str, Any]:
+        os.makedirs(project.viewports_dir, exist_ok=True)
+        vp = project.viewport or self.config.viewport
+        refs = resolve_reference_cameras(project)
+        params = self.build_params(project, filter_views, refs["cameras"])
+        if quality == "fast":
+            params["samples"] = max(8, params["samples"] // 4)
+        for w in refs["warnings"]:
+            print(f"[Capture] WARNING: {w}")
+        n_ref = len(params["reference"])
+        print(f"[Capture] {len(params['views'])} orbit views at {params['resolution'][0]}x{params['resolution'][1]}, "
+              f"{n_ref} reference view(s) (+ albedo), {params['samples']} samples -> {project.viewports_dir}")
 
-import json
-params = json.loads({json.dumps(params_json_str)})
-capture_result = run_viewport_capture(params)
-"""
+        def progress(st):
+            print(f"[Capture]   {st.get('done', 0)}/{st.get('total', '?')} rendered")
 
-        host = self.config.blender.host
-        port = self.config.blender.port
+        status = run_capture_job(
+            params, host=self.config.blender.host, port=self.config.blender.port,
+            call_timeout=float(self.config.blender.timeout), total_timeout=float(vp.timeout),
+            send=self._send, on_progress=progress)
 
-        print(f"[MultiViewportRenderer] Transmitting multi-viewport capture script to Blender ({host}:{port})...")
-        res = send_blender_code(exec_payload, host=host, port=port, timeout=vp_cfg.timeout)
-
-        if is_error(res):
-            err_msg = res.get("message", "Unknown error from Blender") if res else "No response from Blender"
-            raise RuntimeError(f"Multi-viewport capture failed ({res.get('error_type', 'error') if res else 'none'}): {err_msg}")
-
-        # Verify renders on disk
-        verified_viewports = []
-        for vp in self.VIEWPORT_CONFIGS:
-            name = vp["name"]
-            expected_file = os.path.join(project.viewports_dir, f"viewport_{name}.png")
-            if os.path.isfile(expected_file):
-                verified_viewports.append({
-                    "name": name,
-                    "path": expected_file,
-                    "exists": True,
-                    "size_bytes": os.path.getsize(expected_file),
-                    "azimuth": vp["azimuth"],
-                    "elevation": vp["elevation"],
-                    "ortho": vp["ortho"]
-                })
-            else:
-                verified_viewports.append({
-                    "name": name,
-                    "path": expected_file,
-                    "exists": False
-                })
-
+        entries = status.get("results", [])
+        for e in entries:
+            e["exists"] = os.path.isfile(e["path"])
+        orbit = [e for e in entries if e["kind"] == "orbit"]
         manifest = {
+            "schema_version": MANIFEST_SCHEMA,
             "project_name": project.name,
             "viewports_dir": project.viewports_dir,
-            "total_viewports": len(self.VIEWPORT_CONFIGS),
-            "captured_count": sum(1 for v in verified_viewports if v["exists"]),
-            "resolution": [vp_res_x, vp_res_y],
-            "viewports": verified_viewports,
-            "blender_response": res
+            "resolution": params["resolution"],
+            "total_viewports": len(params["views"]),
+            "captured_count": sum(1 for e in orbit if e["exists"]),
+            "viewports": orbit,
+            "reference_views": [e for e in entries if e["kind"] == "reference"],
+            "reference_cameras": {k: dict(v) for k, v in refs["cameras"].items()},
+            "reference_warnings": refs["warnings"],
+            "subjects": status.get("subjects"),
+            "bbox": status.get("bbox"),
+            "state_changes": status.get("state_changes", []),
         }
-
-        manifest_path = os.path.join(project.viewports_dir, "viewport_manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as f:
+        path = os.path.join(project.viewports_dir, "viewport_manifest.json")
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
-
-        print(f"[MultiViewportRenderer] Captured {manifest['captured_count']}/{len(self.VIEWPORT_CONFIGS)} viewports.")
-        print(f"[MultiViewportRenderer] Saved manifest: {manifest_path}")
-
+        print(f"[Capture] Captured {manifest['captured_count']}/{manifest['total_viewports']} orbit views, "
+              f"{sum(1 for e in manifest['reference_views'] if e['exists'])} reference files; manifest {path}")
+        if manifest["state_changes"]:
+            print(f"[Capture] WARNING: scene settings not restored: {manifest['state_changes']}")
         return manifest
