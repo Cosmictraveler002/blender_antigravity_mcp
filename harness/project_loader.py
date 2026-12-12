@@ -44,6 +44,8 @@ class ProjectDefinition:
     segmentation: Dict[str, Any] = field(default_factory=dict)
     # Stage 2 material settings (see harness/materials/builder.py)
     materials: Dict[str, Any] = field(default_factory=dict)
+    # Stage 3 settings (see harness/pipeline/stage_generate.py)
+    generate: Dict[str, Any] = field(default_factory=dict)
 
     # Override-able config
     convergence: Optional[ConvergenceConfig] = None
@@ -238,6 +240,7 @@ def load_project(project_name: str, harness_root: Optional[str] = None) -> Proje
         reference_sheet=reference_sheet,
         segmentation=dict(cfg.get("segmentation") or {}),
         materials=dict(cfg.get("materials") or {}),
+        generate=dict(cfg.get("generate") or {}),
         convergence=convergence,
         render=render,
         viewport=viewport,

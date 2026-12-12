@@ -107,7 +107,35 @@ def _hc_bsdf_input(node, name):
             return sock
     return None
 
-def _hc_render_engines():
+def _hc_enum_values(owner, prop):
+    """
+    Identifiers an enum property accepts. Dynamic enums (view transform, look,
+    display device, render engine) report placeholders through bl_rna in
+    Blender 5.x (['NONE'], or only the built-in engine), so ask Blender itself:
+    assigning an invalid value raises a TypeError listing the valid ones, and
+    leaves the property unchanged.
+    """
+    import ast, re
+    try:
+        setattr(owner, prop, "__harness_probe__")
+    except TypeError as e:
+        m = re.search(r"not found in (\\(.*\\))", str(e))
+        if m:
+            try:
+                vals = ast.literal_eval(m.group(1))
+                vals = [vals] if isinstance(vals, str) else list(vals)
+                if vals:
+                    return vals
+            except (ValueError, SyntaxError):
+                pass
+    except Exception:
+        pass
+    return [item.identifier for item in owner.bl_rna.properties[prop].enum_items]
+
+def _hc_render_engines(scene=None):
+    scene = scene or _hc_bpy.context.scene
+    if scene is not None:
+        return _hc_enum_values(scene.render, "engine")
     prop = _hc_bpy.types.RenderSettings.bl_rna.properties["engine"]
     return [item.identifier for item in prop.enum_items]
 
@@ -128,8 +156,11 @@ def _hc_geometry_types():
 
 def _hc_view_transforms(scene=None):
     scene = scene or _hc_bpy.context.scene
-    prop = scene.view_settings.bl_rna.properties["view_transform"]
-    return [item.identifier for item in prop.enum_items]
+    return _hc_enum_values(scene.view_settings, "view_transform")
+
+def _hc_looks(scene=None):
+    scene = scene or _hc_bpy.context.scene
+    return _hc_enum_values(scene.view_settings, "look")
 '''
 )
 

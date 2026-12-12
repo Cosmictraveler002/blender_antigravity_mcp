@@ -1,6 +1,6 @@
 # Harness Refactor Plan: Staged Remediation and Alpha-Based Texturing
 
-**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 implemented (live Blender render check to run on your machine); Stage 3 next
+**Status:** Stage 0 implemented (awaiting Blender-side check on your machine); Stage 1 implemented (component boxes for the benchmark still need real Gemini output); Stage 2 implemented (live Blender render check to run on your machine); Stage 3 implemented and checked in Blender 5.2.1; Stage 4 next
 **Branch:** `claude/repo-review-pipelines-4c1xoh` (based on `features`, which is now the main line; `main` is behind it)
 **Working rule:** We fix one stage at a time. Each stage ends with its own acceptance tests and a short review before the next stage starts. No stage depends on a later stage being correct.
 
@@ -160,6 +160,29 @@ Measured: synthetic scene: logo found (IoU 0.97 with ground truth, solid ink), g
 | 3.3 | Objects created by the project are tagged (custom property `harness_role = "subject"` or a `Subject` collection) so later stages stop guessing by name. |
 
 **Acceptance:** `initial_render.png` exists after the stage; the scene has the Standard view transform; every subject object has the tag.
+
+### Stage 3 status (implemented)
+
+- `harness/blender/scene_contract.py`: before the script, every object in the file is marked with a run id; afterwards the objects without the mark are the script's. They get `harness_role` (`subject` / `backdrop` / `camera` / `light` / `helper`; a role the script set is kept, an invalid one is reported and replaced). Objects that were already in the scene keep their tags and raise a warning.
+- 3.1: colour management (view transform from `render.view_transform`, look None, exposure 0, gamma 1, no curves; before/after recorded); `material_manifest.json` (schema 2 only) applied to subjects through the 2D builder, the matched component written back as `component_id`; camera = `generate.camera`, else the scene camera, else a front ortho camera framed on the evaluated subject bbox (`ortho_scale = max(w, h·aspect) · padding`); `initial_render.png` as RGBA PNG with file path, format and camera restored. The finaliser uses the capture timeout, not the short command timeout. A stale `initial_render.png` is deleted first.
+- 3.2: scripts get `harness_env()` plus `HARNESS_RUN_ID` and `HARNESS_RENDERS_INITIAL`; `forward_script_to_blender()` for host-side scripts that send themselves into Blender (the Nexus script used to drop the env that way).
+- 3.3 and 6.3 groundwork: `outputs/specs/scene_manifest.json` (schema 1) records roles, component → objects → materials, unmatched subjects, colour management, camera and render.
+- `project.yaml` `generate:` switches: `apply_materials`, `color_management`, `render_initial`, `camera` (unknown keys are an error). The stage fails when the render is missing, the view transform is wrong or nothing is a subject.
+- Nexus: the generator tags its main parts with component ids (chassis, grip, prism, lens barrel, base plate; the glass element keeps its own shader because the builder makes opaque surfaces), marks the floor as backdrop, skips its own seven renders when the harness renders, and no longer has a hardcoded `C:/Users/...` fallback path (also removed from `generate_decals.py`).
+- Tests: `tests/harness/test_stage3_generate.py` runs the Blender-side code against an extended fake `bpy` (roles, component map, materials, colour management, framing, render and restore, opt-outs, end-to-end stage with env check); `tests/harness/blender/test_live_generate.py` is the real-Blender acceptance (scratch scene, open file untouched).
+
+Tested in Blender 5.2.1 LTS: all 6 live tests pass (`pytest -m blender`: socket round trip, version, env injection, error reporting, the Stage 2 flat-material render check within ΔE₀₀ ≤ 2, and the Stage 3 finaliser). Nexus, analyze + generate on a scratch copy: 62 objects tagged (50 subject, 6 camera, 4 light, 1 backdrop, 1 helper), 5 components mapped to 7 objects, exposure 0.65 → 0, `initial_render.png` from `Cam_Front` (Cycles, 1024×576), stage time 38 s.
+
+Found by the live run and fixed:
+- Blender 5.x reports placeholders for dynamic enums through `bl_rna` (`view_transform` / `look` → `['NONE']`, engines → only EEVEE), so `doctor` said Standard was missing and the finaliser would have refused it. `_hc_enum_values` now reads the accepted values from Blender's own error for an invalid assignment (falls back to `bl_rna`); the fake `bpy` copies that behaviour.
+- The live tests never ran against a real add-on: the autouse fixture replaced the session token for every test. Tests marked `blender` now get the real token (read only).
+- A `HarnessReferenceCamera` left in another scene is linked to the current scene before use.
+
+**Still open for Stage 3:**
+- The reference-matched camera is the project's own (`Cam_Front` for Nexus) or a framed front view until 4.4 estimates it from the reference.
+- Decal placement (`decal_<part>_<n>` UV maps) is still not generated, so manifest decals are skipped and reported; the Nexus meshes have no UVs, so their manifest materials use box projection.
+- The legacy "Stage 2.1" packaging-art synthesizer still runs inside `stage_generate` before the script; it should be retired in favour of the Stage 2 decals.
+- `stage_capture` still finds the subject by name; Stage 4.1 switches it to `harness_role`.
 
 ---
 

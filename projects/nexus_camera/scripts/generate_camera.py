@@ -11,23 +11,14 @@ import sys
 import json
 import math
 
-# Standalone execution wrapper: If run directly by Python outside Blender,
-# transmit self to Blender socket server via send_blender_code
+# Run as a host-side process (the harness's socket_client mode): send this file
+# into Blender with the HARNESS_* variables we were given.
 if "bpy" not in sys.modules:
-    import subprocess
-    from harness.blender.client import send_blender_code
+    from harness.blender.client import forward_script_to_blender
 
     script_path = os.path.abspath(__file__)
     print(f"[Generator] Executing {script_path} via Blender socket client...")
-    with open(script_path, "r", encoding="utf-8") as f:
-        code = f.read()
-
-    res = send_blender_code(code)
-    print("[Generator] Blender Response:", res.get("status"))
-    if res.get("status") == "error":
-        print("[Generator] Error:", res.get("message"))
-        sys.exit(1)
-    sys.exit(0)
+    sys.exit(forward_script_to_blender(script_path))
 
 # -------------------------------------------------------------
 # Inside Blender Environment
@@ -42,10 +33,11 @@ renders_dir = os.environ.get("HARNESS_RENDER_DIR", "")
 textures_dir = os.environ.get("HARNESS_TEXTURE_DIR", "")
 
 if not renders_dir:
-    project_root = r"C:\Users\PC\myapps\Blender works\projects\nexus_camera"
-    renders_dir = os.environ.get("HARNESS_RENDER_DIR", os.path.join(project_root, "outputs", "renders"))
-    textures_dir = os.environ.get("HARNESS_TEXTURE_DIR", os.path.join(project_root, "outputs", "textures"))
-    spec_dir = os.environ.get("HARNESS_SPEC_DIR", os.path.join(project_root, "outputs", "specs"))
+    # Run by hand inside Blender: outputs next to this script's project.
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    renders_dir = os.path.join(project_root, "outputs", "renders")
+    textures_dir = textures_dir or os.path.join(project_root, "outputs", "textures")
+    spec_dir = spec_dir or os.path.join(project_root, "outputs", "specs")
 
 os.makedirs(renders_dir, exist_ok=True)
 
@@ -395,6 +387,39 @@ class MaterialSystem:
         f_links.new(f_bump.outputs['Normal'], f_bsdf.inputs['Normal'])
         f_links.new(f_bsdf.outputs['BSDF'], f_out.inputs['Surface'])
         self.mats["FocusRing"] = f_mat
+
+# -------------------------------------------------------------
+# Harness tags (REFACTOR_PLAN Stage 3.3)
+# -------------------------------------------------------------
+# Which analysed component (gemini_vision_analysis.json ids) each main part
+# shows. The harness applies that component's photo-derived material
+# (material_manifest.json) to these objects; every other part keeps the
+# material made here. The front glass element is left out: the manifest
+# builder makes opaque surfaces and would turn the glass into plastic.
+COMPONENT_OF = {
+    "CameraChassis": "comp_main_body",
+    "HandgripBody": "comp_handgrip",
+    "PentaprismViewfinder": "comp_upper_structure",
+    "LensBarrelBase": "comp_lens_barrel",
+    "LensFocusRing": "comp_lens_barrel",
+    "LensBarrelFront": "comp_lens_barrel",
+    "BasePlateTrim": "comp_base_section",
+}
+
+
+def tag_scene():
+    for name, cid in COMPONENT_OF.items():
+        obj = bpy.data.objects.get(name)
+        if obj is not None:
+            obj["harness_role"] = "subject"
+            obj["component_id"] = cid
+    floor = bpy.data.objects.get("StudioFloor")
+    if floor is not None:
+        floor["harness_role"] = "backdrop"
+    aim = bpy.data.objects.get("CamAimTarget")
+    if aim is not None:
+        aim["harness_role"] = "helper"
+
 
 # -------------------------------------------------------------
 # Procedural Camera Builder
@@ -962,6 +987,12 @@ def main():
     except Exception:
         pass
 
+    tag_scene()
+
+    if os.environ.get("HARNESS_RENDERS_INITIAL") == "1":
+        # The harness applies the photo materials and renders initial_render.png.
+        print("[Generator] Build complete (renders left to the harness).")
+        return
     render_all_views(cams)
     print("[Generator] Build & render complete!")
 

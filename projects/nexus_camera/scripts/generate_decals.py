@@ -9,7 +9,9 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-output_dir = r"C:\Users\PC\myapps\Blender works\projects\nexus_camera\outputs\textures\decals"
+_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+output_dir = os.path.join(
+    os.environ.get("HARNESS_TEXTURE_DIR") or os.path.join(_project_root, "outputs", "textures"), "decals")
 os.makedirs(output_dir, exist_ok=True)
 
 # -------------------------------------------------------------

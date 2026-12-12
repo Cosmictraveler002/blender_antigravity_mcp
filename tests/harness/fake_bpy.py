@@ -176,17 +176,180 @@ class UVLayers(list):
         return self[0] if self else None
 
 
-class MeshObject:
-    type = "MESH"
+class IDProps:
+    """Custom properties (obj["key"]) as on Blender ID blocks."""
 
-    def __init__(self, name, uv_maps=(), dims=(1.0, 1.0, 1.0), props=None):
-        self.name = name
-        self.dimensions = dims
-        self.data = types.SimpleNamespace(materials=[], uv_layers=UVLayers(types.SimpleNamespace(name=n) for n in uv_maps))
-        self._props = dict(props or {})
+    def _props_dict(self):
+        if "_props" not in self.__dict__:
+            self._props = {}
+        return self._props
 
     def get(self, key, default=None):
-        return self._props.get(key, default)
+        return self._props_dict().get(key, default)
+
+    def __getitem__(self, key):
+        return self._props_dict()[key]
+
+    def __setitem__(self, key, value):
+        self._props_dict()[key] = value
+
+    def __delitem__(self, key):
+        del self._props_dict()[key]
+
+    def __contains__(self, key):
+        return key in self._props_dict()
+
+    def keys(self):
+        return list(self._props_dict())
+
+
+class SceneObject(IDProps):
+    """Object with a world transform (translation only) and a box of size ``dims``."""
+
+    def __init__(self, name, type_="MESH", data=None, dims=(1.0, 1.0, 1.0), location=(0.0, 0.0, 0.0),
+                 props=None, hide_render=False):
+        self.name = name
+        self.type = type_
+        self.data = data
+        self.dimensions = dims
+        self.location = location
+        self.rotation_euler = (0.0, 0.0, 0.0)
+        self.hide_render = hide_render
+        self._props = dict(props or {})
+
+    @property
+    def matrix_world(self):
+        x, y, z = self.location
+        return [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z], [0.0, 0.0, 0.0, 1.0]]
+
+    @property
+    def bound_box(self):
+        hx, hy, hz = (d / 2.0 for d in self.dimensions)
+        return [(sx * hx, sy * hy, sz * hz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+
+    def evaluated_get(self, depsgraph):
+        return self
+
+
+class MeshObject(SceneObject):
+    def __init__(self, name, uv_maps=(), dims=(1.0, 1.0, 1.0), props=None, location=(0.0, 0.0, 0.0),
+                 hide_render=False):
+        data = types.SimpleNamespace(materials=[], uv_layers=UVLayers(types.SimpleNamespace(name=n) for n in uv_maps))
+        super().__init__(name, "MESH", data, dims, location, props, hide_render)
+
+
+class CameraData:
+    def __init__(self, name):
+        self.name = name
+        self.type = "PERSP"
+        self.sensor_fit = "AUTO"
+        self.ortho_scale = 6.0
+        self.lens = 50.0
+        self.clip_start = 0.1
+        self.clip_end = 100.0
+
+
+def _enum(items):
+    return types.SimpleNamespace(enum_items=[types.SimpleNamespace(identifier=i) for i in items])
+
+
+def _enum_error(value, allowed):
+    # Blender's wording; the compat layer parses the list out of it.
+    return TypeError(f'bpy_struct: item.attr = val: enum "{value}" not found in {tuple(allowed)!r}')
+
+
+class ViewSettings:
+    TRANSFORMS = ("Standard", "Filmic", "AgX", "Raw")
+    LOOKS = ("None", "Medium High Contrast")
+    # Blender 5.x: dynamic enums report a placeholder through bl_rna.
+    bl_rna = types.SimpleNamespace(properties={"view_transform": _enum(["NONE"]), "look": _enum(["NONE"])})
+
+    def __init__(self):
+        self._vt, self._look = "AgX", "Medium High Contrast"
+        self.exposure, self.gamma = 0.65, 1.2
+        self.use_curve_mapping = True
+
+    @property
+    def view_transform(self):
+        return self._vt
+
+    @view_transform.setter
+    def view_transform(self, v):
+        if v not in self.TRANSFORMS:
+            raise _enum_error(v, self.TRANSFORMS)
+        self._vt = v
+
+    @property
+    def look(self):
+        return self._look
+
+    @look.setter
+    def look(self, v):
+        if v not in self.LOOKS:
+            raise _enum_error(v, self.LOOKS)
+        self._look = v
+
+
+class Scene:
+    def __init__(self, bpy):
+        self._bpy = bpy
+        self.objects = []
+        self.camera = None
+        self.view_settings = ViewSettings()
+        self.render = types.SimpleNamespace(
+            resolution_x=1600, resolution_y=900, pixel_aspect_x=1.0, pixel_aspect_y=1.0,
+            filepath="//project_render", engine="CYCLES",
+            image_settings=types.SimpleNamespace(file_format="JPEG", color_mode="RGB"))
+        self.collection = types.SimpleNamespace(objects=types.SimpleNamespace(link=self.link))
+        self.renders = []   # (filepath, camera name, view transform) per render
+
+    def link(self, obj):
+        self.objects.append(obj)
+        if obj not in self._bpy.data.objects:
+            self._bpy.data.objects.append(obj)
+
+
+def make_scene_module(objects=(), orphans=()):
+    """
+    A bpy with one scene holding ``objects`` (``orphans`` exist only in
+    bpy.data), cameras, colour management and a render operator that writes
+    an empty file at ``scene.render.filepath``.
+    """
+    bpy = make_module()
+    bpy.data.objects = Named(lambda name, data=None: SceneObject(name, "MESH", data))
+    bpy.data.objects.new = lambda name, data: _new_object(bpy, name, data)
+    bpy.data.cameras = Named(CameraData)
+    scene = Scene(bpy)
+    for o in objects:
+        scene.link(o)
+    for o in orphans:
+        bpy.data.objects.append(o)
+    bpy.context = types.SimpleNamespace(scene=scene, evaluated_depsgraph_get=lambda: object())
+    geometry = ["MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL", "POINTCLOUD", "VOLUME"]
+    bpy.types = types.SimpleNamespace(
+        Object=types.SimpleNamespace(bl_rna=types.SimpleNamespace(
+            properties={"type": _enum(geometry + ["CAMERA", "LIGHT", "EMPTY", "ARMATURE"])})),
+        RenderSettings=types.SimpleNamespace(bl_rna=types.SimpleNamespace(
+            properties={"engine": _enum(["BLENDER_EEVEE_NEXT", "CYCLES", "BLENDER_WORKBENCH"])})))
+
+    def render(write_still=False, **kw):
+        path = scene.render.filepath
+        scene.renders.append((path, scene.camera.name if scene.camera else None,
+                              scene.view_settings.view_transform))
+        if write_still:
+            with open(path, "wb") as f:
+                f.write(b"PNG")
+        return {"FINISHED"}
+
+    bpy.ops = types.SimpleNamespace(render=types.SimpleNamespace(render=render))
+    return bpy
+
+
+def _new_object(bpy, name, data):
+    type_ = "CAMERA" if isinstance(data, CameraData) else ("EMPTY" if data is None else "MESH")
+    obj = SceneObject(name, type_, data)
+    bpy.data.objects.append(obj)
+    return obj
 
 
 def make_module(objects=()):

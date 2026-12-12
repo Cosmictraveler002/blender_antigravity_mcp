@@ -110,6 +110,21 @@ When Stage 2 (`generate`) or Stage 4 (`refine`) invokes a project script, the ha
 | `HARNESS_VIEWPORT_DIR` | Absolute path to `projects/<project>/outputs/renders/viewports/` |
 | `HARNESS_TEXTURE_DIR` | Absolute path to `projects/<project>/outputs/textures/` |
 | `HARNESS_GENERATE_SCRIPT` | Absolute path to project's procedural generate script (`scripts/generate_<name>.py`) |
+| `HARNESS_RUN_ID` | Generate only: id of this generate run |
+| `HARNESS_RENDERS_INITIAL` | Generate only: `"1"` when the harness renders `initial_render.png` itself (the script may skip its own renders) |
+
+A host-side generate script that sends itself into Blender should do it with `harness.blender.client.forward_script_to_blender(__file__)`, which forwards the `HARNESS_*` variables above (plain `send_blender_code` drops them).
+
+### What the harness does after the generate script (Stage 3)
+
+`harness/blender/scene_contract.py` runs in Blender after the script and writes `outputs/specs/scene_manifest.json`:
+
+* **Tags.** Each object the script made gets the custom property `harness_role`: `subject`, `backdrop`, `camera`, `light` or `helper`. Set it yourself where the default guess is wrong; otherwise cameras and lights go by type, render-visible geometry is `backdrop` when its name says so (`StudioFloor`, `Backdrop.001`) and `subject` otherwise, and the rest is `helper`.
+* **Components.** Set `obj["component_id"] = "<component id from the analysis>"` on the parts that show an analysed component. Those subjects (or subjects whose name matches a component id) get the component's photo-derived material from `material_manifest.json`; other parts keep the script's materials.
+* **Colour management.** Standard view transform (or `render.view_transform`), look None, exposure 0, gamma 1.
+* **Initial render.** `initial_render.png` from `generate.camera` in `project.yaml`, else the scene camera, else a front orthographic camera framed on the subjects.
+
+`project.yaml` switches (all optional): `generate: {apply_materials: true, color_management: true, render_initial: true, camera: Cam_Front}`. The stage fails if the render is missing, the view transform is wrong, or no object is tagged `subject`.
 
 ### How Project Scripts Must Read Configuration
 ```python

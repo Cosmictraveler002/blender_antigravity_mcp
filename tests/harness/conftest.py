@@ -112,13 +112,27 @@ class FakeBlenderServer:
         self._sock.close()
 
 
+def _real_session_token():
+    """The running add-on's token (env var, else ~/.blender_mcp/session.token), read before isolation."""
+    from harness.blender.client import get_session_token
+    return get_session_token()
+
+
+_REAL_TOKEN = _real_session_token()
+
+
 @pytest.fixture(autouse=True)
-def isolated_session_token(monkeypatch, tmp_path_factory):
-    """Never read or write the real ~/.blender_mcp token during tests."""
+def isolated_session_token(request, monkeypatch, tmp_path_factory):
+    """
+    Never read or write the real ~/.blender_mcp token during tests. Tests
+    marked ``blender`` talk to the real add-on, so they get its token (read
+    once at start-up, never written).
+    """
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("BLENDER_MCP_TOKEN", TEST_TOKEN)
+    live = request.node.get_closest_marker("blender") is not None
+    monkeypatch.setenv("BLENDER_MCP_TOKEN", _REAL_TOKEN if live and _REAL_TOKEN else TEST_TOKEN)
     monkeypatch.delenv("BLENDER_MCP_DISABLE_AUTH", raising=False)
     # Deterministic segmentation whatever is installed (rembg would download
     # weights); the model backend has its own opt-in test.

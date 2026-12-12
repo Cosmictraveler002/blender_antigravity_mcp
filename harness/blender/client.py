@@ -237,6 +237,29 @@ def send_blender_script(
     return send_blender_code(preamble + code, host=host, port=port, timeout=timeout)
 
 
+def harness_env_from_environ(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """The ``HARNESS_*`` part of an environment (the contract a script was given)."""
+    environ = os.environ if environ is None else environ
+    return {k: str(v) for k, v in environ.items() if k.startswith("HARNESS_")}
+
+
+def forward_script_to_blender(script_path: str, timeout: Optional[float] = None) -> int:
+    """
+    For a generate script started as a host-side process (``socket_client`` mode)
+    that runs itself inside Blender: send it with the ``HARNESS_*`` variables it
+    was given, ``__file__`` and ``__name__``, print its output and return an
+    exit code (0 on success).
+    """
+    res = send_blender_script(script_path, env=harness_env_from_environ(), timeout=timeout)
+    out = get_stdout(res)
+    if out.strip():
+        print(out.rstrip())
+    if is_error(res):
+        print(f"[Blender] {res.get('error_type', 'error')}: {res.get('message')}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Execute Python code inside a running Blender instance.")
     parser.add_argument("script_file", nargs="?", help="Path to a Python script to execute in Blender")
